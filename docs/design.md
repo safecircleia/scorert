@@ -30,11 +30,11 @@ computes with the same f32 activations.
 
 | Check | Bar | Result |
 |---|---|---|
-| Tiny random models | logits within 1e-4 of transformers / laya, as on the CPU | not yet measured |
-| Gemma, real Q4 weights | decision-token logits within 1e-2 of the CPU; the same verdict on 500 sampled conversations | not yet measured |
-| Vigil fp16 | same flags as the CPU on 100 inputs, max probability difference below 1e-3 | not yet measured |
-| Speed | median warm verdict at least 1.5x faster than the CPU on 4 threads | not yet measured |
-| Memory | peak resident plus GPU memory at most 200 MB above the CPU path | not yet measured |
+| Tiny random models | logits within 1e-4 of transformers / laya, as on the CPU | Met: the tests assert it |
+| Gemma, real Q4 weights | decision-token logits within 1e-2 of the CPU; the same verdict on 500 sampled conversations | Met: at most 2.7e-05; the same verdict on all 500 |
+| Vigil fp16 | same flags as the CPU on 100 inputs, max probability difference below 1e-3 | Met: same flags on all 100, difference at most 8.1e-07 |
+| Speed | median warm verdict at least 1.5x faster than the CPU on 4 threads | Met: against `precise` 2.4x faster on Gemma and 1.9x on Vigil, against the default int8 mode 1.8x on both; on a desktop also running other work |
+| Memory | peak resident plus GPU memory at most 200 MB above the CPU path | Met: 123 MiB more on Gemma and 82 MiB on Vigil, loading included |
 
 ## Choice decoding (Gemma)
 
@@ -144,6 +144,20 @@ any slice.
   dequantized weights).
 - Vigil stays fp16, as published (lossless).
 
+## Threads
+
+Phones mix fast and slow cores, and Android moves threads between them. Two rules came out of timing on physical
+phones (`scripts/devices.sh`):
+
+- A request runs inside the thread pool. Handing each matrix product to the pool from the caller's thread put the
+  caller and the workers to sleep between products, and on a phone with two fast cores two threads were then slower
+  than one.
+- Products are split into many small chunks, each a job of its own, so that a slow core holds up the rest by one
+  small chunk at most.
+
+The default stays at four threads: eight were faster on most phones tried and slower on one, and cost more CPU
+time.
+
 ## GPU
 
 Built with the `gpu` cargo feature and turned on per engine with the option `gpu`. Compute shaders run through
@@ -157,8 +171,8 @@ Built with the `gpu` cargo feature and turned on per engine with the option `gpu
   and cosines are computed on the CPU and uploaded, because shading languages bound their precision loosely.
 - **Matrix products** are where the time goes. Each invocation takes 8, 16 or 32 inputs of a row, more for larger
   matrices with more inputs. A matrix with few rows also splits each row's columns across workgroups and adds the
-  partial sums in a second pass: without that, the test GPU ran short, wide matrices at about a seventh of the speed
-  of tall ones.
+  partial sums in a second pass: without that, the test GPU ran short, wide matrices several times slower than tall
+  ones on short inputs.
 - **Self-check.** When the model is opened, fixed inputs run on the CPU and then on the GPU; if the results differ,
   the GPU is not used. Between them the inputs reach every matrix product kernel a request can.
 - **Memory.** The weights are copied to GPU memory once, layer by layer, and each layer's mapped pages are released
@@ -167,7 +181,8 @@ Built with the `gpu` cargo feature and turned on per engine with the option `gpu
 - **Falling back.** A model or machine the backend cannot run (no adapter, a software adapter, other weight types),
   a driver error, a lost device, 30 seconds without an answer or an output that is not a number or all zeros turns
   the GPU off for that engine. The request is finished on the CPU, the GPU's copy of the weights is freed, and
-  `info` says why.
+  `info` says why. Size is not a failure: a conversation too long for the device's buffers or dispatches runs on the
+  CPU and the GPU stays on. A Vigil model whose longest input would not fit is never put on the GPU.
 - **Privacy.** Every GPU buffer that held activations, keys or values is zeroed when its request ends; once a GPU
   has failed, that cannot be guaranteed. Copies that wgpu and the graphics driver make in flight are out of
   ScoreRT's reach.

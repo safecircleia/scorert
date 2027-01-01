@@ -484,7 +484,8 @@ impl Engine {
     pub fn run(&mut self, request: &str) -> String {
         #[cfg(not(target_arch = "wasm32"))]
         let started = std::time::Instant::now();
-        let outcome = catch_unwind(AssertUnwindSafe(|| self.call(request)));
+        let workers = self.pool.clone();
+        let outcome = catch_unwind(AssertUnwindSafe(|| workers.enter(|| self.call(request))));
         let response = match outcome {
             Ok(Ok(mut value)) => {
                 value["ok"] = json!(true);

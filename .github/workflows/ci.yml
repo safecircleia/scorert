@@ -115,6 +115,23 @@ jobs:
           rustup target add wasm32-wasip1
       - run: cargo test --release --locked --target wasm32-wasip1 --no-default-features
 
+  # Many cheap phones have Arm cores without sdot, which the real Arm runner above always has.
+  test-neon:
+    name: test (NEON without dot product, under QEMU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update && sudo apt-get install -y qemu-user
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add aarch64-unknown-linux-musl
+      - run: cargo test --release --locked --target aarch64-unknown-linux-musl
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: qemu-aarch64 -cpu cortex-a53
+
   build:
     uses: ./.github/workflows/build.yml
 
