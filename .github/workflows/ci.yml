@@ -29,7 +29,7 @@ jobs:
       # A fixed version, so that a new Rust release's lints cannot fail unrelated pull requests.
       - run: |
           rustup toolchain install 1.101 --profile minimal -c clippy,rustfmt && rustup default 1.101
-          rustup target add aarch64-linux-android x86_64-linux-android wasm32-unknown-unknown wasm32-wasip1
+          rustup target add aarch64-linux-android x86_64-linux-android aarch64-apple-ios wasm32-unknown-unknown wasm32-wasip1
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - name: Clippy for the Android and web kernels
@@ -38,6 +38,12 @@ jobs:
             cargo clippy --locked --lib --target "$target" -- -D warnings
           done
           cargo clippy --locked --lib --target wasm32-wasip1 --no-default-features -- -D warnings
+      - name: Clippy with the GPU backend
+        run: |
+          cargo clippy --locked --all-targets --features gpu -- -D warnings
+          for target in aarch64-linux-android aarch64-apple-ios; do
+            cargo clippy --locked --lib --target "$target" --features gpu -- -D warnings
+          done
       - run: python3 -m py_compile python/*.py
 
   dependencies:
@@ -70,6 +76,31 @@ jobs:
         env:
           RUST: ${{ matrix.rust }}
       - run: cargo test --release --locked
+      # The GPU backend must build with the oldest Rust too.
+      - if: matrix.rust == '1.89'
+        run: cargo check --locked --all-targets --features gpu
+
+  test-gpu:
+    name: test (GPU, ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux runners have no graphics chip: Mesa's lavapipe runs the Vulkan kernels on the CPU. macOS runs them on
+        # Metal.
+        os: [ubuntu-latest, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # Without SCORERT_REQUIRE_GPU, a runner without a GPU would skip the GPU tests and pass.
+      - run: cargo test --release --locked --features gpu
+        env:
+          SCORERT_REQUIRE_GPU: '1'
 
   test-wasm:
     name: test (wasm kernels under Node)

@@ -75,6 +75,21 @@ pub struct View<T: Element> {
     _backing: Arc<Backing>,
 }
 
+#[cfg(feature = "gpu")]
+impl<T: Element> View<T> {
+    /// Drops the view's pages from this process; reading them again maps them back from the file.
+    pub fn release(&self) {
+        #[cfg(unix)]
+        if let Backing::Mapped(map) = &*self._backing {
+            let offset = self.ptr as usize - map.as_ptr() as usize;
+            let len = self.len * size_of::<T>();
+            // SAFETY: a read-only mapping of a file the caller does not change, so dropped pages come back as
+            // they were. Only memory use depends on the advice being taken.
+            let _ = unsafe { map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, offset, len) };
+        }
+    }
+}
+
 // SAFETY: a view only ever reads the backing bytes, which are immutable while any view exists.
 unsafe impl<T: Element> Send for View<T> {}
 // SAFETY: as above.

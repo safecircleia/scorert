@@ -11,6 +11,11 @@ use crate::tensor::{Batch, Heads, Matrix, attend};
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
 
+#[cfg(feature = "gpu")]
+mod gpu;
+#[cfg(all(test, feature = "gpu"))]
+pub use gpu::PROBE;
+
 #[derive(Deserialize)]
 struct Config {
     hidden: usize,
@@ -111,6 +116,21 @@ pub struct Vigil {
     full: Rope,
     local: Rope,
     spec: Spec,
+    #[cfg(feature = "gpu")]
+    gpu: Option<gpu::Net>,
+}
+
+#[cfg(feature = "gpu")]
+impl Vigil {
+    /// Gives back the GPU's copy of the weights.
+    pub fn drop_gpu(&mut self) {
+        self.gpu = None;
+    }
+
+    #[cfg(test)]
+    pub fn on_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
 }
 
 impl Vigil {
@@ -192,6 +212,8 @@ impl Vigil {
             scorer,
             spec,
             cfg,
+            #[cfg(feature = "gpu")]
+            gpu: None,
         };
         vigil.check_spec()?;
         Ok(vigil)
@@ -216,22 +238,48 @@ impl Vigil {
         if ok { Ok(()) } else { Err(Error::new("bad vigil decision spec")) }
     }
 
+    /// Moves the encoder's arithmetic to the GPU, after checking that it agrees with the CPU.
+    #[cfg(feature = "gpu")]
+    pub fn use_gpu(&mut self, gpu: std::sync::Arc<crate::gpu::Gpu>, pool: &Pool) -> std::result::Result<(), String> {
+        self.gpu = Some(gpu::Net::new(gpu, self, pool)?);
+        Ok(())
+    }
+
     /// Rows of the embedding table.
     pub fn vocab(&self) -> usize {
         self.cfg.vocab
     }
 
-    /// One logit per marker position for a token sequence.
-    fn logits(&self, ids: &[u32], markers: &[usize], qtype: usize, pool: &Pool) -> Vec<f32> {
-        let cfg = &self.cfg;
-        let (n, d) = (ids.len(), cfg.hidden);
-        let dim = d / cfg.heads;
-        let mut x = vec![0.0; n * d];
+    /// The first layer's input: each token's normalised embedding.
+    fn embedded(&self, ids: &[u32]) -> Vec<f32> {
+        let d = self.cfg.hidden;
+        let mut x = vec![0.0; ids.len() * d];
         for (row, &id) in x.chunks_exact_mut(d).zip(ids) {
             self.embed.read_row(id as usize, row);
         }
-        layer_norm(&mut x, &self.embed_norm, None, cfg.eps);
+        layer_norm(&mut x, &self.embed_norm, None, self.cfg.eps);
+        x
+    }
 
+    /// The encoder: each token's hidden state after the layers and the final norm.
+    fn encode(&self, x: Vec<f32>, pool: &Pool) -> Vec<f32> {
+        #[cfg(feature = "gpu")]
+        if let Some(net) = &self.gpu
+            && net.gpu.failure().is_none()
+        {
+            match net.encode(self, &x) {
+                Ok(out) => return out,
+                Err(reason) => net.gpu.fail(reason),
+            }
+        }
+        self.encode_cpu(x, pool)
+    }
+
+    fn encode_cpu(&self, mut x: Vec<f32>, pool: &Pool) -> Vec<f32> {
+        let cfg = &self.cfg;
+        let d = cfg.hidden;
+        let n = x.len() / d;
+        let dim = d / cfg.heads;
         let heads = Heads { heads: cfg.heads, kv_heads: cfg.heads, dim, scale: 1.0 / (dim as f32).sqrt() };
         for layer in &self.layers {
             let mut h = x.clone();
@@ -263,6 +311,14 @@ impl Vigil {
             add(&mut x, &layer.wo.apply(&Batch::new(&act, cfg.intermediate, false), pool));
         }
         layer_norm(&mut x, &self.final_norm, None, cfg.eps);
+        x
+    }
+
+    /// One logit per marker position for a token sequence.
+    fn logits(&self, ids: &[u32], markers: &[usize], qtype: usize, pool: &Pool) -> Vec<f32> {
+        let cfg = &self.cfg;
+        let (n, d) = (ids.len(), cfg.hidden);
+        let mut x = self.encode(self.embedded(ids), pool);
 
         let type_row = &self.type_emb[qtype * d..][..d];
         for row in x.chunks_exact_mut(d) {

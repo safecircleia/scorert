@@ -7,6 +7,10 @@ mod api;
 mod choose;
 mod container;
 mod gemma;
+#[cfg(all(feature = "gpu", target_arch = "wasm32"))]
+compile_error!("the gpu feature does not support the browser yet");
+#[cfg(feature = "gpu")]
+mod gpu;
 mod kernels;
 mod math;
 mod pool;
