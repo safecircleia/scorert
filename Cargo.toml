@@ -14,7 +14,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [features]
 default = ["threads"]
 threads = ["dep:rayon"]
-# Runs the transformer layers on the GPU (Vulkan, Metal, DirectX 12) when the engine option `gpu` is set.
+# Runs the transformer layers on the GPU (Vulkan, Metal) when the engine option `gpu` is set.
 gpu = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
