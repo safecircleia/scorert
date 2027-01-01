@@ -83,12 +83,18 @@ fn control_tokens_typed_by_a_user_are_plain_text() {
     assert_eq!(prompt.iter().filter(|&&id| id == special[0]).count(), 1);
 }
 
-/// Final-norm logits of every position, feeding the prompt in pieces of `chunk` tokens.
-fn gemma_logits(engine: &mut Engine, prompt: &[u32], chunk: usize, int8: bool) -> Vec<f32> {
+/// Final-norm logits of every position, feeding the prompt in pieces of the sizes in `pieces`, over and over.
+fn gemma_logits(engine: &mut Engine, prompt: &[u32], pieces: &[usize], int8: bool) -> Vec<f32> {
     let Engine { model: Model::Gemma { net, cache, .. }, pool, .. } = engine else { panic!("expected gemma") };
     cache.truncate(0);
     let mut out = Vec::new();
-    for tokens in prompt.chunks(chunk) {
+    let mut rest = prompt;
+    for size in pieces.iter().cycle() {
+        if rest.is_empty() {
+            break;
+        }
+        let (tokens, after) = rest.split_at(rest.len().min(*size));
+        rest = after;
         let hidden = net.forward(tokens, cache, int8, true, pool);
         for row in hidden.chunks_exact(net.cfg.hidden) {
             out.extend(net.logits(row, pool));
@@ -107,7 +113,7 @@ fn gemma_matches_transformers() {
         let mut engine = open(&format!("tiny-gemma-{quant}.scorert"), true);
         // 47 tokens cross the window of 8 many times; chunking must not change anything.
         for chunk in [prompt.len(), 1, 5] {
-            let error = max_diff(&gemma_logits(&mut engine, &prompt, chunk, false), &want);
+            let error = max_diff(&gemma_logits(&mut engine, &prompt, &[chunk], false), &want);
             assert!(error < 1e-4, "{quant}, chunks of {chunk}: {error}");
         }
     }
@@ -120,7 +126,7 @@ fn int8_activations_stay_close() {
         let prompt = ids(&golden[format!("gemma_{quant}")]["prompt"]);
         let want = golden_tensor(&format!("gemma.{quant}.logits"));
         let mut engine = open(&format!("tiny-gemma-{quant}.scorert"), false);
-        let got = gemma_logits(&mut engine, &prompt, 64, true);
+        let got = gemma_logits(&mut engine, &prompt, &[64], true);
         let spread = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let error = max_diff(&got, &want);
         println!("int8 activations, {quant}: max logit error {error} (largest logit {spread})");
@@ -269,8 +275,11 @@ fn long_conversations_keep_their_newest_text() {
 
 #[test]
 fn vigil_matches_laya() {
+    check_vigil(&mut open("tiny-vigil.scorert", true));
+}
+
+fn check_vigil(engine: &mut Engine) {
     let golden = golden();
-    let mut engine = open("tiny-vigil.scorert", true);
     for (n, case) in golden["vigil"].as_array().unwrap().iter().enumerate() {
         let state = case["state"].as_str().unwrap();
         {
@@ -287,7 +296,7 @@ fn vigil_matches_laya() {
                 assert!(error < 1e-4, "state {n} {question}: {error}");
             }
         }
-        let response = run(&mut engine, json!({"op": "classify", "text": state}));
+        let response = run(engine, json!({"op": "classify", "text": state}));
         assert_eq!(response["flags"], case["flags"], "{response}");
         assert!((response["severity"].as_f64().unwrap() - case["severity"].as_f64().unwrap()).abs() < 1e-4);
         for (category, p) in case["probs"].as_object().unwrap() {
@@ -429,6 +438,130 @@ fn a_tokenizer_that_leaves_a_control_token_unprotected_is_refused() {
     bytes[flags + end_of_turn] = 0;
     let error = Engine::from_backing(in_memory(&bytes), Options::default()).err().expect("must be refused");
     assert!(error.to_string().contains("<end_of_turn>"), "{error}");
+}
+
+#[cfg(not(feature = "gpu"))]
+#[test]
+fn asking_for_a_gpu_in_a_build_without_one_says_so() {
+    let options = Options::from_json(r#"{"gpu": true}"#).unwrap();
+    let info = run(&mut engine("tiny-vigil.scorert", options), json!({"op": "info"}));
+    assert_eq!(info["backend"], "cpu");
+    assert_eq!(info["gpu_error"], "this build has no GPU support", "{info}");
+}
+
+#[cfg(feature = "gpu")]
+mod gpu {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use super::*;
+    use crate::api::Accelerator;
+    use crate::gpu::{Gpu, for_test};
+
+    /// An engine on the GPU, or None on a machine without one.
+    fn open_gpu(name: &str) -> Option<Engine> {
+        for_test()?;
+        let mut engine = engine(name, Options { gpu: true, precise: true, threads: 2, ..Options::default() });
+        let info = run(&mut engine, json!({"op": "info"}));
+        assert_eq!(info["backend"], "gpu", "{info}");
+        Some(engine)
+    }
+
+    fn gpu_of(engine: &Engine) -> Arc<Gpu> {
+        let Accelerator::Gpu(gpu) = &engine.accelerator else { panic!("not on the GPU") };
+        gpu.clone()
+    }
+
+    #[test]
+    fn gemma_matches_transformers() {
+        let Some(mut engine) = open_gpu("tiny-gemma-q4.scorert") else { return };
+        let prompt = ids(&golden()["gemma_q4"]["prompt"]);
+        let want = golden_tensor("gemma.q4.logits");
+        // Whole, in pieces, and with single tokens in between, which the CPU takes and the GPU must then be given.
+        for pieces in [&[64][..], &[9], &[7, 1, 3, 1, 1, 9]] {
+            let error = max_diff(&gemma_logits(&mut engine, &prompt, pieces, false), &want);
+            assert!(error < 1e-4, "pieces of {pieces:?}: {error}");
+        }
+        assert_eq!(gpu_of(&engine).failure(), None);
+    }
+
+    #[test]
+    fn vigil_matches_laya() {
+        let Some(mut engine) = open_gpu("tiny-vigil.scorert") else { return };
+        check_vigil(&mut engine);
+        assert_eq!(gpu_of(&engine).failure(), None);
+    }
+
+    #[test]
+    fn weights_the_gpu_cannot_read_stay_on_the_cpu() {
+        if for_test().is_none() {
+            return;
+        }
+        let options = Options { gpu: true, precise: true, ..Options::default() };
+        let mut engine = engine("tiny-gemma-f32.scorert", options);
+        let info = run(&mut engine, json!({"op": "info"}));
+        assert_eq!(info["backend"], "cpu", "{info}");
+        assert!(info["gpu_error"].as_str().unwrap().contains("Q4"), "{info}");
+        let golden = golden();
+        let got = gemma_logits(&mut engine, &ids(&golden["gemma_f32"]["prompt"]), &[64], false);
+        assert!(max_diff(&got, &golden_tensor("gemma.f32.logits")) < 1e-4);
+    }
+
+    #[test]
+    fn the_cpu_takes_over_from_a_failed_gpu() {
+        for name in ["tiny-gemma-q4.scorert", "tiny-vigil.scorert"] {
+            let Some(mut engine) = open_gpu(name) else { return };
+            let request = json!({"op": "classify", "text": "c: hello the cat"});
+            let before = run(&mut engine, request.clone());
+            gpu_of(&engine).fail("injected failure");
+            let after = run(&mut engine, request);
+            assert_eq!(after["ok"], true, "{after}");
+            for key in ["answer", "flags"] {
+                assert_eq!(after[key], before[key], "{name}");
+            }
+            let info = run(&mut engine, json!({"op": "info"}));
+            assert_eq!((&info["backend"], &info["gpu_error"]), (&json!("cpu"), &json!("injected failure")));
+        }
+    }
+
+    #[test]
+    fn a_forward_the_gpu_drops_halfway_runs_again_on_the_cpu() {
+        let Some(mut engine) = open_gpu("tiny-gemma-q4.scorert") else { return };
+        let mut cpu = open("tiny-gemma-q4.scorert", true);
+        // 141 tokens: three batches, each read back.
+        let prompt = ids(&golden()["gemma_q4"]["prompt"]).repeat(3);
+        let want = gemma_logits(&mut cpu, &prompt, &[prompt.len()], false);
+        gpu_of(&engine).reads_left.store(1, Relaxed);
+        assert_eq!(gemma_logits(&mut engine, &prompt, &[prompt.len()], false), want);
+        assert_eq!(gpu_of(&engine).failure(), Some("injected failure"));
+
+        // The same after tokens that the GPU did compute: only the failed forward runs again.
+        let Some(mut engine) = open_gpu("tiny-gemma-q4.scorert") else { return };
+        gpu_of(&engine).reads_left.store(2, Relaxed);
+        let got = gemma_logits(&mut engine, &prompt, &[10, prompt.len()], false);
+        assert!(max_diff(&got, &want) < 1e-4);
+        assert_eq!(gpu_of(&engine).failure(), Some("injected failure"));
+    }
+
+    #[test]
+    fn the_gpus_copy_of_the_cache_ends_with_the_request() {
+        let Some(mut engine) = open_gpu("tiny-gemma-q4.scorert") else { return };
+        let on_gpu = |engine: &Engine| {
+            let Model::Gemma { cache, .. } = &engine.model else { panic!() };
+            cache.on_gpu()
+        };
+        run(&mut engine, json!({"op": "classify", "text": "c: hello"}));
+        assert!(!on_gpu(&engine));
+        // A stream is one request: the copy lasts until it ends.
+        let start = json!({"op": "generate", "user": "the cat sat", "max_tokens": 6, "stream": true});
+        let mut chunk = run(&mut engine, start);
+        assert!(on_gpu(&engine), "the prompt runs on the GPU");
+        while chunk["done"] == false {
+            chunk = run(&mut engine, json!({"op": "next", "stream": chunk["stream"]}));
+        }
+        assert!(!on_gpu(&engine));
+        assert_eq!(gpu_of(&engine).failure(), None);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -8,6 +8,9 @@ use crate::pool::Pool;
 use crate::tensor::{Batch, Heads, Matrix, attend};
 use crate::{Error, Result};
 
+#[cfg(feature = "gpu")]
+mod gpu;
+
 /// Tokens run at once during prefill; bounds the size of the activation buffers.
 const BATCH: usize = 64;
 
@@ -53,12 +56,22 @@ pub struct Cache {
     pub tokens: Vec<u32>,
     /// Floats per token in each layer's keys (and in its values).
     width: usize,
+    /// Tokens the last `reserve` made room for, to size the GPU's copy.
+    #[cfg(feature = "gpu")]
+    room: usize,
+    /// The GPU's copy of the keys and values, for the length of a request.
+    #[cfg(feature = "gpu")]
+    gpu: Option<Box<gpu::Session>>,
 }
 
 impl Cache {
     /// Forgets everything after the first `len` tokens, overwriting it and freeing the memory: one long
     /// conversation must not leave its cache allocated.
     pub fn truncate(&mut self, len: usize) {
+        #[cfg(feature = "gpu")]
+        {
+            self.gpu = None; // cleared as it is dropped
+        }
         let len = len.min(self.tokens.len());
         if self.tokens.is_empty() {
             return;
@@ -83,6 +96,16 @@ impl Cache {
     pub fn reserve(&mut self, tokens: usize) {
         self.k.iter_mut().chain(&mut self.v).for_each(|layer| layer.reserve_exact(tokens * self.width));
         self.tokens.reserve_exact(tokens);
+        #[cfg(feature = "gpu")]
+        {
+            self.room = self.tokens.len() + tokens;
+        }
+    }
+
+    /// Whether the GPU holds a copy of the keys and values.
+    #[cfg(all(test, feature = "gpu"))]
+    pub fn on_gpu(&self) -> bool {
+        self.gpu.is_some()
     }
 
     /// Floats allocated for keys and values, used or not.
@@ -115,6 +138,9 @@ pub struct Gemma {
     norm: Vec<f32>,
     full: Rope,
     local: Rope,
+    /// The layers on the GPU, when the engine asks for it and it works.
+    #[cfg(feature = "gpu")]
+    gpu: Option<gpu::Net>,
 }
 
 impl Gemma {
@@ -170,12 +196,30 @@ impl Gemma {
             local: Rope::new(hd, cfg.local_theta),
             layers,
             cfg,
+            #[cfg(feature = "gpu")]
+            gpu: None,
         })
+    }
+
+    /// Moves the layers' arithmetic to the GPU, after checking that it agrees with the CPU.
+    #[cfg(feature = "gpu")]
+    pub fn use_gpu(&mut self, gpu: std::sync::Arc<crate::gpu::Gpu>, pool: &Pool) -> std::result::Result<(), String> {
+        self.gpu = Some(gpu::Net::new(gpu, self, pool)?);
+        Ok(())
     }
 
     pub fn new_cache(&self) -> Cache {
         let empty = || (0..self.layers.len()).map(|_| Vec::new()).collect();
-        Cache { k: empty(), v: empty(), tokens: Vec::new(), width: self.cfg.kv_heads * self.cfg.head_dim }
+        Cache {
+            k: empty(),
+            v: empty(),
+            tokens: Vec::new(),
+            width: self.cfg.kv_heads * self.cfg.head_dim,
+            #[cfg(feature = "gpu")]
+            room: 0,
+            #[cfg(feature = "gpu")]
+            gpu: None,
+        }
     }
 
     /// Bytes of keys and values that each token adds to the cache.
@@ -186,6 +230,26 @@ impl Gemma {
     /// Runs `tokens` after what is cached. Returns their final hidden states: all of them, or only
     /// the last one.
     pub fn forward(&self, tokens: &[u32], cache: &mut Cache, int8: bool, all: bool, pool: &Pool) -> Vec<f32> {
+        // A single token is a step of text generation, which the CPU does faster.
+        #[cfg(feature = "gpu")]
+        if let Some(net) = &self.gpu
+            && tokens.len() > 1
+            && net.gpu.failure().is_none()
+        {
+            let start = cache.len();
+            match net.forward(self, tokens, cache, all) {
+                Ok(out) => return out,
+                Err(reason) => {
+                    // The CPU runs the whole forward again, from the cache as it was.
+                    net.gpu.fail(reason);
+                    cache.truncate(start);
+                }
+            }
+        }
+        self.forward_cpu(tokens, cache, int8, all, pool)
+    }
+
+    fn forward_cpu(&self, tokens: &[u32], cache: &mut Cache, int8: bool, all: bool, pool: &Pool) -> Vec<f32> {
         let mut out = Vec::new();
         for chunk in tokens.chunks(BATCH) {
             let hidden = self.step(chunk, cache, int8, pool);
@@ -200,13 +264,8 @@ impl Gemma {
 
     fn step(&self, tokens: &[u32], cache: &mut Cache, int8: bool, pool: &Pool) -> Vec<f32> {
         let cfg = &self.cfg;
-        let (n, d, hd) = (tokens.len(), cfg.hidden, cfg.head_dim);
-        let mut x = vec![0.0; n * d];
-        let embed_scale = (d as f32).sqrt();
-        for (row, &token) in x.chunks_exact_mut(d).zip(tokens) {
-            self.embed.read_row(token as usize, row);
-            row.iter_mut().for_each(|v| *v *= embed_scale);
-        }
+        let (d, hd) = (cfg.hidden, cfg.head_dim);
+        let mut x = self.embed(tokens);
         let start = cache.len();
         let heads = Heads { heads: cfg.heads, kv_heads: cfg.kv_heads, dim: hd, scale: cfg.attn_scale };
 
@@ -251,6 +310,18 @@ impl Gemma {
         }
         cache.tokens.extend_from_slice(tokens);
         rms_norm(&mut x, &self.norm, cfg.rms_eps);
+        x
+    }
+
+    /// The first layer's input: each token's embedding, scaled.
+    fn embed(&self, tokens: &[u32]) -> Vec<f32> {
+        let d = self.cfg.hidden;
+        let mut x = vec![0.0; tokens.len() * d];
+        let scale = (d as f32).sqrt();
+        for (row, &token) in x.chunks_exact_mut(d).zip(tokens) {
+            self.embed.read_row(token as usize, row);
+            row.iter_mut().for_each(|v| *v *= scale);
+        }
         x
     }
 
