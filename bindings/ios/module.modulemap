@@ -1,0 +1,4 @@
+module CScoreRT {
+    header "scorert.h"
+    export *
+}

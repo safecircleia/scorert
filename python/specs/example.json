@@ -1,0 +1,12 @@
+{
+  "type": "choice-chat",
+  "system": "You sort support messages. Answer with one JSON object and nothing else.",
+  "user_prefix": "Messages:\n",
+  "max_lines": 20,
+  "choices": [
+    "{\"queue\": \"billing\"}",
+    "{\"queue\": \"bug\", \"urgent\": false}",
+    "{\"queue\": \"bug\", \"urgent\": true}",
+    "{\"queue\": \"other\"}"
+  ]
+}

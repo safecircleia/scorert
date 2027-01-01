@@ -1,0 +1,138 @@
+# ScoreRT design
+
+ScoreRT is SafeCircle's on-device inference runtime. It runs two model families:
+
+- **Gemma 3 1B** chat classifiers, such as Horizon Mobile: the model reads a chat window and one of a fixed set
+  of answers is picked.
+- **Vigil**: a ModernBERT (mmBERT) encoder with a small decision head that scores seven risk categories.
+
+Priorities, in order: low RAM, precision, speed. CPU only in v0.1. No network, no disk writes, no logging.
+
+## Pass bars (written before measuring)
+
+Engineering bars, measured on 2027-01-01 with the real checkpoints, which are not in this repository. The
+tests in it use tiny random-weight models.
+
+| Check | Bar | Result |
+|---|---|---|
+| Tokenizer | 100% token-id match with Hugging Face `tokenizers` on sampled chat prompts and edge cases, both vocabularies | Met: 0 differ on 29,633 Gemma prompts, 29,633 Vigil inputs and 69 edge cases |
+| Architecture (tiny random models) | logits within 1e-4 of transformers / laya | Met: the tests assert it |
+| Gemma, real weights, unquantized | decision-token logits within 1e-2 of transformers fp32 | Met: at most 1.3e-05 over 8 prompts of 331 to 804 tokens (2.6e-05 over the whole vocabulary), same top token every time |
+| Vigil fp16 | same flags as the PyTorch reference, max probability difference below 1e-3 | Met: same flags on 100 inputs, difference at most 1.2e-07 |
+| RAM | peak RSS below LiteRT-LM (Gemma) and TFLite (Vigil) | Met, see the [README](../README.md#performance) |
+| Speed | warm verdict latency below them on the same machine and thread count | Gemma: met. Vigil: met at the median only (slower at the 90th percentile and on a full 512-token window) |
+
+## Choice decoding (Gemma)
+
+A classifier that answers with one of a small set of strings does not need to generate them token by token. The
+decision spec stored in the model file lists the allowed answers, the system prompt and how a chat window is cut.
+
+1. Tokenize each choice on its own, without special tokens, and append the `<end_of_turn>` id. The sequences
+   must be distinct and hold that id only at the end.
+2. Build a token trie.
+3. At a node with one child, take it without running the output layer. Consecutive forced tokens are fed as one
+   batch.
+4. At a branch, run the output layer for the children only, take the argmax, and report each child's softmax
+   probability over the candidates.
+5. Stop when a single choice remains.
+
+The result equals greedy decoding whenever greedy would itself emit one of the choices. Candidate-only logits
+mean the 262k-row output matrix is never scanned, so its pages stay on disk.
+
+The prompt is `<bos><start_of_turn>user\n{system}\n\n{user}<end_of_turn>\n<start_of_turn>model\n`, where `user`
+is the spec's `user_prefix` followed by the last `max_lines` lines, with surrounding whitespace stripped (the
+Gemma chat template trims).
+
+If the prompt does not fit `max_context`, the oldest tokens are dropped first. A long line is cut, not dropped
+whole, so more of what was said is still read. A verdict computed from a NaN is an error, never a guess.
+
+### Prefix reuse
+
+The tokens up to and including the user prefix are fixed. Every call tokenizes the whole prompt and reuses the
+cached keys and values only when it starts with that whole pinned prefix; otherwise it runs cold. After a verdict
+only the pinned prefix stays cached and the rest is zeroed. A text stream that has not ended keeps its
+conversation cached until it finishes, is stopped, or another request ends it. Closing the engine zeroes it all.
+
+## Gemma 3 math (Gemma 3 1B IT)
+
+- hidden 1152, layers 26, heads 4, kv heads 1, head_dim 256, intermediate 6912, vocab 262144
+- embedding output is multiplied by sqrt(1152) = 33.94112549695428 (f32; a bf16 reference rounds it to 34.0)
+- RMSNorm eps 1e-6; the checkpoint stores `w`, the scale applied is `1 + w`
+- layer: `x += norm2(attn(norm1(x)))`, then `x += norm4(mlp(norm3(x)))`; `mlp = down(gelu_tanh(gate(x)) * up(x))`
+- attention: q/k RMSNorm over head_dim, then RoPE; scale `256^-0.5 = 1/16`; causal; softmax in f32
+- layer `i` is full attention when `(i + 1) % 6 == 0`, otherwise sliding: token `q` sees `k` when `k > q - 512`
+- RoPE theta 1e6 for full layers, 10000 for sliding layers; `rotate_half` splits the head in two halves
+- final RMSNorm; logits are `h · E^T` (tied embedding), no softcap
+- stop ids: 1 (`<eos>`), 106 (`<end_of_turn>`); bos 2, `<start_of_turn>` 105
+- LoRA merge: `W + (alpha / r) · B·A` in fp32, then quantize from fp32
+
+## Vigil math
+
+Encoder (ModernBERT, `jhu-clsp/mmBERT-base`):
+
+- hidden 768, layers 22, heads 12 (head_dim 64), intermediate 1152, vocab 256000
+- embeddings then LayerNorm; LayerNorm eps 1e-5 without bias; final LayerNorm
+- layer: `x += Wo(attn(attn_norm(x)))` (layer 0 has no attn_norm), `x += mlp(mlp_norm(x))`
+- `mlp(x) = Wo(gelu_erf(a) * b)` where `a, b = Wi(x).chunk(2)`: the activation is on the first half
+- `Wqkv` is one matrix (2304 = q | k | v); attention scale `1/8`; bidirectional; RoPE theta 160000 everywhere
+- layer `i` is full attention when `i % 3 == 0`, otherwise sliding: `|i - j| <= 64`
+
+Decision head:
+
+- `h += type_emb[qtype]` on every position
+- two pre-norm `TransformerEncoderLayer`s (12 heads, feed-forward 3072, **ReLU**, LayerNorm eps 1e-5 with bias,
+  linears with bias)
+- scorer on the marker positions: `LayerNorm → Linear → gelu_erf → Linear(→1)`
+
+Decision (follows the checkpoint's `vigil_spec.json`, not the 1024 in the agent config):
+
+- two rows per conversation: `category` (8 markers) and `severity` (5 markers): `prefix_ids + tail of the state
+  tokens + [sep]`, at most `seq_len` = 512; ScoreRT runs the true length instead of padding
+- softmax per question with its temperature; category index 0 is benign
+- gate `threshold` (or `argmax`) and per-category thresholds from the spec
+
+## Tokenizers
+
+Both are byte-fallback BPE with `" " → "▁"`:
+
+- Gemma: no word splitting (the pre-tokenizer splits on spaces that no longer exist). Added tokens are matched
+  first.
+- mmBERT: Metaspace, prepend `▁` to each segment and split before each `▁`. Added tokens are matched first.
+
+Merge order: lowest rank first, leftmost on ties. A character that is not in the vocabulary becomes its UTF-8
+`<0xXX>` byte tokens if every byte has one, and `<unk>` otherwise (a run of those is one `<unk>`).
+
+Chat text is encoded with control tokens disabled (`<bos>`, `<eos>`, `<start_of_turn>`, `<end_of_turn>` …), so
+typed text cannot fake a turn end or separator. Other added tokens still match, as Hugging Face does.
+
+## Model file
+
+A `.scorert` file is a plain [safetensors](https://github.com/huggingface/safetensors) file:
+
+- `__metadata__["scorert"]`: JSON with format version, architecture, config, tokenizer settings, decision spec.
+- Tensor names are canonical (`layers.{i}.q`, ...). Quantized tensors add a `.scale` tensor:
+  - `Q8`: dtype I8 `[rows, cols]`, scale F32 `[rows]`
+  - `Q4`: dtype U8 `[rows, cols/2]`, scale F16 `[rows, cols/32]`; ggml `Q4_0` nibble layout: byte `j` of a
+    32-value block holds element `j` (low nibble) and element `j + 16` (high nibble), value `(nibble - 8) · scale`
+- Tokenizer tables are sorted so lookups are binary searches in the mapped file (no hash maps in RAM).
+- The embedding table is written last.
+
+The loader checks every shape, dtype and size against the architecture with checked arithmetic before building
+any slice.
+
+## Precision rules
+
+- Weights are read straight from the mapped file in one layout for all CPUs; nothing is repacked into RAM.
+- f32 accumulation in the kernels and f32 softmax for the choice; the Vigil decision softmax is f64, as in the
+  reference. Results do not depend on the thread count: each output value is computed by one thread.
+- Activations: dynamic int8 per 32-value block for the integer kernels, or `precise` mode (f32 activations,
+  dequantized weights).
+- Vigil stays fp16, as published (lossless).
+
+## Platforms
+
+- One Rust crate. Core has no C/C++ dependencies.
+- API: one JSON-in, JSON-out call, wrapped as a C ABI, Kotlin/JNI, Swift and wasm.
+- Android: `arm64-v8a` (and x86_64 for emulators), `-z max-page-size=16384`.
+- iOS: static library; building the XCFramework needs a Mac.
+- Web: wasm `simd128`, single-threaded.

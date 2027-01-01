@@ -1,0 +1,185 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/safecircle-logo-white.svg">
+  <img src="docs/assets/safecircle-logo-black.svg" alt="SafeCircle" height="64">
+</picture>
+
+# ScoreRT
+
+**A small on-device inference runtime, written in Rust.**<br>
+Runs Gemma 3 chat classifiers and the Vigil risk classifier on the CPU, for Android, iOS and the web.
+
+[Quick start](#quick-start) · [Performance](#performance) · [Platforms](#platforms) · [Design](docs/design.md) · [Limits](#limits)
+
+![Status: alpha](https://img.shields.io/badge/status-alpha-ff4b1f)
+![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-111318)
+![Platforms: Android, iOS, Web](https://img.shields.io/badge/platforms-Android%20%C2%B7%20iOS%20%C2%B7%20Web-111318)
+![Runs on the device](https://img.shields.io/badge/inference-on--device-111318)
+
+</div>
+
+> [!WARNING]
+> **ScoreRT is alpha software.** The API and the model file format can change without notice. No app uses it
+> yet, it has never run on a physical phone or on iOS, and it should not be used to make safety decisions.
+
+## Why
+
+- **Low memory.** Weights are read straight from the mapped model file. After a verdict, a Gemma 3 1B model
+  holds about 15 MiB of anonymous memory.
+- **Fast verdicts.** For Gemma, the system prompt is computed once and a closed set of answers is scored
+  instead of generated: the output layer runs only where the answers differ, and each of those choices comes
+  with a probability.
+- **Private.** No network calls, no files written, no logging. A conversation's cached keys and values are
+  zeroed when its verdict or text stream ends.
+- **Small.** The Android library is about 1 MiB and the wasm file 0.4 MiB.
+
+## Quick start
+
+Needs Rust 1.89 or later.
+
+```sh
+git clone https://github.com/safecircleia/scorert
+cd scorert
+cargo build --release
+
+echo '{"op":"classify","messages":["a: hello","b: the cat on the mat"]}' \
+  | ./target/release/scorert tests/fixtures/tiny-gemma-q4.scorert
+```
+
+That test model has random weights, so its answer means nothing; it shows the request and response format.
+
+## Convert a model
+
+```sh
+# Gemma 3 1B, with an optional LoRA adapter and your own decision spec
+python3 python/convert.py gemma3 --base gemma-3-1b-it --adapter my-adapter \
+    --decision python/specs/example.json --name my-classifier --out my-classifier.scorert
+
+# Vigil (https://github.com/safecircleia/vigil)
+python3 python/convert.py vigil --model vigil-checkpoint --name vigil --out vigil.scorert
+```
+
+Only numpy is needed. The directories must look like this:
+
+- Gemma: `--base` holds `config.json`, one `model.safetensors` and `tokenizer.json`; `--adapter` is a PEFT
+  LoRA folder.
+- Vigil: `--model` holds `model.safetensors`, `encoder/config.json`, `tokenizer/tokenizer.json` and
+  `litert/vigil_spec.json`.
+
+A decision spec holds the system prompt, the allowed answers and how many of the latest messages to read; see
+[python/specs/example.json](python/specs/example.json). Converted Gemma weights stay under the
+[Gemma Terms](https://ai.google.dev/gemma/terms) ([licensing notes](docs/research.md#licensing)).
+
+## API
+
+One JSON request in, one JSON response out. The command line reads one request per line.
+
+| Request | What it does |
+|---|---|
+| `{"op":"classify","messages":[…]}` or `{"op":"classify","text":"…"}` | Gemma: `answer`, its `probability`, and per-field probabilities in `scores`. Vigil: `flags`, `scores`, `benign`, `severity` |
+| `{"op":"generate","user":"…","system":"…","max_tokens":128}` | Greedy text generation (Gemma); add `"stream":true`. `system` is trusted text |
+| `{"op":"generate","prompt":"…"}` | The same from a raw prompt, control tokens included: trusted text only |
+| `{"op":"next","stream":1}` | The next piece of the stream that `generate` returned |
+| `{"op":"stop","stream":1}` | Ends that stream and drops its text |
+| `{"op":"info"}` | Model, thread count and kernels in use |
+| `{"op":"tokenize","text":"…"}`, `{"op":"score","ids":[…],"candidates":[…]}` | For tooling and parity checks |
+
+A failed request answers `{"ok":false,"error":"…"}`. `classify`, `generate` and `score` end an open stream.
+
+**Options** are set when a model is opened, not per request: as flags on the command line (`--threads`,
+`--precise`, `--max-context`) or as the options argument of the bindings, for example
+`{"threads": 2, "precise": false, "max_context": 4096}`.
+
+| Option | Meaning |
+|---|---|
+| `threads` | Default: up to four |
+| `precise` | f32 activations instead of int8 |
+| `max_context` | Gemma only, in tokens. Default 4096, at most 32,768 |
+
+**Long chats.** A Gemma decision spec says how many of the latest messages are read (`max_lines`); older ones
+are left out, and the reply does not say so. If those messages still do not fit `max_context`, the oldest tokens
+are dropped and the reply says `truncated`. Vigil reads the newest tokens that fit its 512-token window and
+reports `truncated` the same way.
+
+## Platforms
+
+| Platform | How |
+|---|---|
+| Android 7+ (arm64-v8a, x86_64) | `rustup target add aarch64-linux-android x86_64-linux-android`, then `ANDROID_NDK_HOME=… bindings/android/build.sh`, then `ScoreRT.open(path).use { it.run(request) }` from Kotlin. `bindings/android/smoke.sh MODEL` runs it on a device or emulator and also needs `ANDROID_HOME`, `adb` and `kotlinc`. |
+| iOS 15+ | On a Mac with Xcode: `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`, then `bindings/ios/build-xcframework.sh`, then add the Swift package. |
+| Web | `bindings/web/build.sh` (needs wasm-pack), then `load(await fetch(url))` inside a Web Worker. Serve the model uncompressed, with `Content-Length`. Single thread; the whole model sits in wasm memory, which a phone browser may refuse. |
+| C | [include/scorert.h](include/scorert.h) |
+
+## Performance
+
+Measured on 2027-01-01 on a desktop Ryzen 7 7730U with four threads, **not on a phone**, on the CPU on both
+sides, over 30 held-out synthetic chats. The references are Google's
+[LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) 0.21.0 (greedy, a new conversation per check) and
+Vigil's TFLite fp32 file with [LiteRT](https://github.com/google-ai-edge/LiteRT) 2.4.1.
+
+**Gemma 3 1B classifier** (Horizon Mobile)
+
+| | ScoreRT q4 | LiteRT-LM int4 | LiteRT-LM int8 |
+|---|---|---|---|
+| Model file | 676 MiB | 568 MiB | 1,001 MiB |
+| Verdict: median / 90th percentile | 1.5 / 2.4 s | 4.2 / 5.2 s | 3.9 / 4.6 s |
+| First verdict after loading | 5.5 s | 7.6 s | 5.6 s |
+| Load | under 0.1 s | 2 s (4 s the first time) | 1 s (1.6 s the first time) |
+| Peak memory (resident) | 470 MiB | 1,305 MiB | 1,711 MiB |
+| Cache written next to the model | none | 542 MiB | 962 MiB |
+
+Per token ScoreRT is no faster (103 prompt tokens per second against 107 and 131). It is quicker per verdict
+because it computes the system prompt once and scores the allowed answers instead of generating them.
+LiteRT-LM's memory includes its Python host (47 MiB).
+
+**Vigil**
+
+| | ScoreRT fp16 | TFLite fp32 |
+|---|---|---|
+| Model file | 626 MiB | 1,229 MiB |
+| Verdict: median / 90th percentile | 1.2 / 1.8 s | 1.5 / 1.6 s |
+| Peak memory (resident) | 326 MiB | 1,143 MiB |
+
+Flags matched TFLite on every chat tested, with probabilities within 0.000005. ScoreRT's time grows with the
+conversation and the TFLite file's does not: a full 512-token window takes about 3.0 s in ScoreRT and 1.4 s in
+TFLite.
+
+**Web** (headless Chrome, one thread, Gemma q4, a two-line chat): load 1.6 s over localhost (0.65 s from a copy
+in OPFS), first verdict 18 s, later ones about 2.7 s, 698 MiB of wasm memory.
+
+**Code size:** LiteRT-LM 0.21.0 adds 21.8 MiB (arm64) and 27.9 MiB (x86_64) of native libraries to an Android
+release build; ScoreRT's library is 1.0 and 1.2 MiB.
+
+## Limits
+
+- CPU only; no GPU, NPU or TPU.
+- Two model families: Gemma 3 text, and ModernBERT with Vigil's head. It is not a general runtime.
+- No 32-bit Arm.
+- Run so far on an x86_64 Linux desktop, headless Chrome on it, and an x86_64 Android emulator. The Arm kernels
+  have only run under QEMU, so there are no phone figures.
+- x86 without AVX2, such as that emulator, falls back to scalar code and is several times slower than
+  LiteRT-LM (a first verdict took 33 s against 9 s; thread counts were not matched).
+- No i8mm kernels yet.
+- iOS has never run. The Rust library builds, but the framework needs a Mac and the Swift wrapper has never
+  been compiled.
+
+## Development
+
+```sh
+cargo test --release
+cargo test --release --target aarch64-unknown-linux-musl               # NEON kernels under QEMU
+cargo test --release --target wasm32-wasip1 --no-default-features      # wasm kernels under Node
+```
+
+`python/make_fixtures.py` builds the tiny test models, and `python/check_parity.py` compares a converted model
+with the reference implementations. Both need more than numpy (PyTorch, transformers, and for
+Vigil the `laya` package); their first lines say what. [docs/design.md](docs/design.md) explains how the pieces work and what they
+had to pass.
+
+Contributions follow the [SafeCircle contributing guide](https://github.com/safecircleia/.github/blob/main/CONTRIBUTING.md).
+
+## Licence
+
+No licence has been chosen yet, so all rights are reserved. Model weights are not part of this repository and
+have their own terms.

@@ -1,0 +1,20 @@
+# Cross-testing the SIMD kernels from x86-64 Linux:
+#   cargo test --release --target aarch64-unknown-linux-musl              (NEON and sdot, under qemu)
+#   cargo test --release --target wasm32-wasip1 --no-default-features    (simd128, under node)
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+runner = "qemu-aarch64 -cpu max"
+
+[target.wasm32-wasip1]
+rustflags = ["-C", "target-feature=+simd128"]
+runner = "node scripts/wasi-run.mjs"
+
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]
+
+# Android 15+ devices may use 16 KB pages.
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
