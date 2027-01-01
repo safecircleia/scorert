@@ -1,11 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/safecircle-logo-white.svg">
-  <img src="docs/assets/safecircle-logo-black.svg" alt="SafeCircle" height="64">
-</picture>
-
-# ScoreRT
+<h1><img src="docs/brand/banner.svg" alt="ScoreRT"></h1>
 
 **A small on-device inference runtime, written in Rust.**<br>
 Runs Gemma 3 chat classifiers and the Vigil risk classifier on the CPU, for Android, iOS and the web.
