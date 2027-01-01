@@ -69,7 +69,7 @@ pub fn exp(x: f32) -> f32 {
     p * f32::from_bits(((n as i32 + 127) as u32) << 23)
 }
 
-/// tanh(x) (Eigen's rational approximation).
+/// tanh(x): the rational approximation of Eigen 3.4's `generic_fast_tanh_float` (MPL-2.0; see NOTICE).
 #[inline(always)]
 pub fn tanh(x: f32) -> f32 {
     let x = x.clamp(-7.905_311, 7.905_311);

@@ -83,7 +83,7 @@ pub fn dot_i8<const N: usize>(w: &[i8], xs: [&[f32]; N]) -> [f32; N] {
     )
 }
 
-/// The 32 values of a q4 block as int8 in [-8, 7].
+/// The 32 values of a q4 block as int8 in [-8, 7]. As ggml's x86 kernels do it (MIT; see NOTICE).
 ///
 /// # Safety
 /// `block` points to 16 readable bytes.
@@ -130,6 +130,7 @@ pub fn dot_q4<const N: usize>(w: &[u8], scales: &[u16], xs: [&[f32]; N]) -> [f32
 ///
 /// Pairwise `maddubs` needs the first operand unsigned: |w| with the sign moved onto x. With weights and
 /// activations in [-127, 127] no pair sum can saturate (2 * 127 * 127 < 32767).
+/// As ggml's x86 kernels do it (MIT; see NOTICE).
 #[inline]
 #[target_feature(enable = "avx2")]
 fn int_dot(w: __m256i, magnitude: __m256i, x: __m256i) -> __m256i {

@@ -11,6 +11,7 @@ Runs Gemma 3 chat classifiers and the Vigil risk classifier on the CPU, for Andr
 ![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-111318)
 ![Platforms: Android, iOS, Web](https://img.shields.io/badge/platforms-Android%20%C2%B7%20iOS%20%C2%B7%20Web-111318)
 ![Runs on the device](https://img.shields.io/badge/inference-on--device-111318)
+![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-111318)
 
 </div>
 
@@ -180,5 +181,6 @@ Contributions follow the [SafeCircle contributing guide](https://github.com/safe
 
 ## Licence
 
-No licence has been chosen yet, so all rights are reserved. Model weights are not part of this repository and
-have their own terms.
+ScoreRT is released under the [Apache License 2.0](LICENSE); see [NOTICE](NOTICE). The licence does not cover
+the ScoreRT and SafeCircle names and logos, including the artwork in [docs/brand](docs/brand/README.md). Model
+weights are not part of this repository and have their own terms.

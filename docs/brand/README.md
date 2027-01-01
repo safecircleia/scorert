@@ -31,6 +31,11 @@ SafeCircle's corner rule: the top-left and bottom-right corners are round, the o
 The name is set in Unbounded, "Score" at weight 700 and "RT" at 300, and is already outlined in the files. Running
 text uses Figtree. Both are under the SIL Open Font License.
 
+## Licence
+
+The ScoreRT and SafeCircle names and logos, and the artwork in this folder, are not covered by the repository's
+Apache licence. Use them only to refer to ScoreRT and SafeCircle.
+
 ## Rules
 
 - Write it **ScoreRT**: one word, capital S, capital RT.
