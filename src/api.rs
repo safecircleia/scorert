@@ -28,7 +28,7 @@ pub struct Options {
     pub threads: usize,
     /// Keep activations in f32 instead of quantizing them to int8 for quantized weights.
     pub precise: bool,
-    /// Longest prompt kept, in tokens (Horizon). 0 means 4096.
+    /// Longest prompt kept, in tokens (Gemma). 0 means 4096.
     pub max_context: usize,
 }
 
@@ -283,7 +283,8 @@ impl Chat {
         self.sequences.iter().map(Vec::len).max().unwrap_or(0)
     }
 
-    /// Probabilities for the answer fields that a branch splits on.
+    /// For each answer field that a branch separates cleanly, the probability of each value at that branch,
+    /// given what was chosen before it.
     fn scores(&self, choice: &Choice) -> Value {
         let mut scores = Map::new();
         for branch in &choice.branches {

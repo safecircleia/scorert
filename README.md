@@ -77,7 +77,7 @@ One JSON request in, one JSON response out. The command line reads one request p
 
 | Request | What it does |
 |---|---|
-| `{"op":"classify","messages":[…]}` or `{"op":"classify","text":"…"}` | Gemma: `answer`, its `probability`, and per-field probabilities in `scores`. Vigil: `flags`, `scores`, `benign`, `severity` |
+| `{"op":"classify","messages":[…]}` or `{"op":"classify","text":"…"}` | Gemma: `answer`, its `probability`, and `scores` (see below). Vigil: `flags`, `scores`, `benign`, `severity` |
 | `{"op":"generate","user":"…","system":"…","max_tokens":128}` | Greedy text generation (Gemma); add `"stream":true`. `system` is trusted text |
 | `{"op":"generate","prompt":"…"}` | The same from a raw prompt, control tokens included: trusted text only |
 | `{"op":"next","stream":1}` | The next piece of the stream that `generate` returned |
@@ -86,6 +86,10 @@ One JSON request in, one JSON response out. The command line reads one request p
 | `{"op":"tokenize","text":"…"}`, `{"op":"score","ids":[…],"candidates":[…]}` | For tooling and parity checks |
 
 A failed request answers `{"ok":false,"error":"…"}`. `classify`, `generate` and `score` end an open stream.
+
+**Gemma `scores`.** The answer is chosen one branch at a time. Where a branch separates the values of an answer
+field cleanly, `scores` gives the probability of each value at that branch, given what was already chosen. Other
+fields are left out.
 
 **Options** are set when a model is opened, not per request: as flags on the command line (`--threads`,
 `--precise`, `--max-context`) or as the options argument of the bindings, for example
