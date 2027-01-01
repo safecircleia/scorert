@@ -1,0 +1,334 @@
+---
+title: "Low-memory on-device inference by scoring fixed answers"
+author: "Tomás Palma Sánchez"
+date: "2027-01-01"
+output:
+  pdf_document:
+    number_sections: true
+    latex_engine: xelatex
+    includes:
+      in_header: assets/header.tex
+      before_body: assets/titlepage.tex
+fontsize: 10pt
+geometry: margin=2.2cm
+colorlinks: true
+linkcolor: black
+citecolor: black
+urlcolor: blue
+bibliography: references.bib
+csl: assets/ieee.csl
+link-citations: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 7.4, fig.height = 2.75, dev = "cairo_pdf")
+# The title page sets the ScoreRT lockup, made from the brand file.
+status <- system2("rsvg-convert", c("-f", "pdf", "-o", "assets/scorert-lockup.pdf", "../brand/lockup-light.svg"))
+stopifnot(status == 0)
+library(ggplot2)
+```
+
+# Abstract {-}
+
+ScoreRT is an alpha inference runtime, written in Rust, for two safety classifiers that run on the CPU: Gemma 3 1B
+chat classifiers and the Vigil risk classifier, a ModernBERT encoder. Weights are read straight from the mapped model
+file. For Gemma, the system prompt is computed once and reused, and the answer is picked from a closed set by running
+the output layer only where the allowed answers differ, instead of generating text.
+
+On a laptop CPU with four threads, a Gemma 3 1B verdict with 4-bit weights took a median of 1.5 s after the first one,
+with 470 MiB of peak resident memory, against 4.2 s and 1,305 MiB for LiteRT-LM with 4-bit weights. For each token it
+actually processed, ScoreRT was not faster. Its verdicts are quicker because it does less work, and the LiteRT-LM setup
+it was compared with opened a new conversation for every check. Vigil in fp16 took a median of 1.2 s and 326 MiB,
+against 1.5 s and 1,143 MiB for its fp32 TensorFlow Lite file, and was slower at the 90th percentile and on the longest
+conversations. Agreement with the reference implementation at the level of logits was checked for Gemma with
+unquantised weights. Whether 4-bit weights with 8-bit activations reach the same decisions is not established here. No
+figure comes from a phone.
+
+# Introduction
+
+A classifier that runs on the device can read a conversation without sending it anywhere. The price is memory and
+time: a phone has little of either to spare, and the model competes with everything else on it.
+
+General runtimes such as llama.cpp [@llamacpp] and LiteRT-LM [@litertlm] are built to generate text with many model
+families. A classifier that answers with one of a handful of strings needs much less. It does not have to generate,
+and most of its prompt is the same on every call. ScoreRT is a small runtime for that narrower job. It is not a
+general runtime: it runs Gemma 3 text models and ModernBERT with Vigil's decision head, and nothing else.
+
+This report describes version 0.1.0 [@scorert]: what it computes, how its correctness was checked, and what was
+measured, including what the measurements do not show. No SafeCircle app uses it yet.
+
+# Background
+
+**The models.** Gemma 3 1B [@gemma3] is a small decoder with grouped-query attention [@gqa], rotary position
+embeddings [@rope] and a sliding attention window on most layers. SafeCircle's Horizon Mobile classifier is a
+fine-tune of it [@horizonmobile]. Vigil [@vigil] is a multilingual classifier fine-tuned from Laya [@laya], whose
+encoder is mmBERT [@mmbert], a ModernBERT model [@modernbert], with a small head that scores seven risk categories and a
+severity level.
+
+**Related ideas.** The parts ScoreRT is made of are known. Multiplying matrices in 8-bit integers, with activations
+quantised as they arrive, cuts the memory that inference needs [@llmint8], and llama.cpp quantises activations to 8 bits
+when it runs 4-bit weights on a CPU [@llamacpp]. Reusing the computation over a fixed prompt prefix is prompt
+caching [@promptcache]. Restricting output to allowed strings is constrained decoding, usually driven by a grammar or
+a finite-state machine [@guided], and skipping model calls where only one continuation is possible is the jump-forward
+decoding of SGLang [@sglang]. ScoreRT handles the simplest case, a finite list of answers, with a token trie.
+
+# Design
+
+## Model file
+
+A `.scorert` file is a safetensors file [@safetensors]: a JSON header followed by tensors. The header metadata holds
+the format version, the architecture, the model configuration, the tokenizer settings and, for a Gemma classifier, a
+*decision spec*: the system prompt, the allowed answers and how many of the latest messages to read. A Python
+converter that needs only numpy can merge a LoRA adapter [@lora] into the base weights in fp32, and quantises once. The loader
+checks every shape, data type and size against the architecture with checked arithmetic before building any slice.
+
+## Weights and kernels
+
+Weight matrices are read straight from the mapped file, in one layout for every CPU, with nothing repacked into
+memory. The web build has no file mapping and holds the whole file in WebAssembly memory. The tokenizer tables are
+sorted and searched in the same mapped file.
+
+Table: Weight formats and where the converter uses them by default.
+
+| Format | Layout | Default use |
+|:--|:----|:------|
+| fp16 | 16-bit floats | Vigil |
+| Q8 | 8-bit integers, one scale per row | Gemma embedding table, which is also its output layer |
+| Q4 | 4-bit, one fp16 scale per 32 values (ggml `Q4_0` nibble order [@llamacpp]) | Gemma linear layers |
+
+In Gemma's linear layers, including the projections inside attention, the inputs are quantised to 8-bit integers in
+blocks of 32 as they arrive; a `precise` option keeps them in fp32. Attention scores and weighted sums are computed in
+fp32, and Gemma's output layer and all of Vigil take fp32 inputs. Dot products have x86-64 (AVX2
+with FMA and F16C), Arm NEON (using the dot-product extension where present) and WebAssembly SIMD versions, each
+tested against a scalar version that is also the fallback. The instruction set is chosen when the program runs. Work
+is split over output rows and query tokens on up to four threads by default; the web build uses one.
+
+## The Gemma path
+
+The tokenizer is BPE [@bpe] with a byte fallback. The prompt is Gemma's chat template around the spec's system text, a fixed
+user prefix and the most recent messages. Messages older than the spec's limit are left out, and the reply does not say
+so. If the rest does not fit the context limit (4,096 tokens by default), the oldest tokens are dropped and the reply
+says `truncated`.
+
+Keys and values are cached in fp32. For the 1B model each token adds 52 KiB, about 25 MiB for a 500-token prompt.
+Everything up to and including the user prefix is the same on every call. ScoreRT computes it once and reuses the cache
+only when the new prompt starts with exactly that prefix; otherwise it starts from nothing.
+
+## Choosing an answer
+
+Each allowed answer is tokenised, the end-of-turn token is appended, and the sequences form a trie. Where only one
+continuation is possible, the token is taken without running the output layer, and consecutive forced tokens are fed
+to the model as one batch. At a branch the output layer is evaluated for the candidate tokens only and the highest is
+followed. The walk stops as soon as one answer remains, so the tokens after the last branch are never run. Because only
+a few rows of the 262,144-row output matrix are needed, most of it stays on disk.
+
+The result equals greedy decoding whenever greedy decoding would itself produce one of the allowed answers.
+
+```{=latex}
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+  font=\ttfamily\footnotesize,
+  run/.style={draw=ink, rounded corners=2pt, fill=wash, inner sep=3.5pt},
+  skip/.style={draw=muted, dashed, rounded corners=2pt, text=muted, inner sep=3.5pt},
+  fork/.style={circle, fill=vermilion, draw=ink, inner sep=2.6pt},
+  edge/.style={draw=ink, line width=0.6pt}]
+  \node[run]  (head)  at (0,0)      {\{" queue ": \textperiodcentered{}"};
+  \node[fork] (a)     at (2.6,0)    {};
+  \node[skip] (bill)  at (5.2,1.35) {billing "\} <eot>};
+  \node[run]  (bug)   at (5.5,0)    {bug ", \textperiodcentered{}" urgent ":};
+  \node[skip] (other) at (5.2,-1.35){other "\} <eot>};
+  \node[fork] (b)     at (8.5,0)    {};
+  \node[skip] (no)    at (10.9,0.65) {\textperiodcentered{}false \} <eot>};
+  \node[skip] (yes)   at (10.9,-0.65){\textperiodcentered{}true \} <eot>};
+  \draw[edge] (head) -- (a);
+  \draw[edge] (a) |- (bill.west);
+  \draw[edge] (a) -- (bug);
+  \draw[edge] (a) |- (other.west);
+  \draw[edge] (bug) -- (b);
+  \draw[edge] (b) |- (no.west);
+  \draw[edge] (b) |- (yes.west);
+\end{tikzpicture}
+\caption{The trie for the four answers of the example spec in the repository, which sorts support messages. A dot is a
+branch, where the output layer runs for the candidates only. Solid boxes are tokens run through the model; dashed boxes
+are never run. A leading dot stands for a space. Choosing \texttt{\{"queue": "billing"\}} needs the output layer once, on three candidates.}
+\end{figure}
+```
+
+**What the probability means.** At each branch ScoreRT applies a softmax to the candidates' logits only. The answer's
+probability is the product along its path. It says how the model divides its preference among the allowed answers. It
+is not a probability over the whole vocabulary, and it has not been calibrated against outcomes. Where a branch cleanly
+separates the values of a field of the answer, the first such branch is also reported per value, as `scores`.
+
+## The Vigil path
+
+Vigil reads a conversation through two rows, one asking for the category and one for the severity. Each row is a fixed
+prefix, the newest tokens of the conversation that fit in a 512-token window, and a separator. The encoder and the
+decision head run once per row, at the true length instead of padded to 512. Each question has its own softmax
+temperature, and a category is flagged when it passes the threshold in the checkpoint's spec, which can also require it to be
+the top category. The weights stay in fp16.
+
+## What happens to chat text
+
+The library makes no network calls, writes no files and logs nothing. Chat text is encoded with control tokens disabled, so
+typed text cannot fake the end of a turn. After a verdict, the cache is cut back to the fixed prefix and the dropped
+keys and values are overwritten with zeros. That covers the cache only: activations, other working buffers and the
+request text are freed without being wiped.
+
+## Interfaces and platforms
+
+A request is one JSON object and so is the reply. The same call is exposed as a command-line tool, a C interface,
+Kotlin, Swift and WebAssembly.
+
+Table: Platform status in version 0.1.0.
+
+| Platform | What has run |
+|:----|:--------|
+| x86-64 Linux | Run on a laptop |
+| Web (WebAssembly SIMD) | Run in headless Chrome on that laptop, one thread |
+| Android 7 and later (arm64-v8a, x86_64) | Run on an x86_64 emulator; the Arm kernels have only run under QEMU |
+| iOS 15 and later | The Rust library builds; it has never run and the Swift wrapper has never been compiled |
+
+# Correctness
+
+The tests in the repository use tiny random-weight models with expected outputs from the reference implementations,
+the transformers library for Gemma and the Laya package [@laya] for ModernBERT. With fp32 inputs, logits must be within $10^{-4}$ for fp32, Q8 and Q4
+weights; greedy decoding must produce the same tokens. With 8-bit inputs, logits must be within 5% of the largest
+reference logit. Every SIMD kernel is compared with the scalar one on random inputs, and the NEON and WebAssembly
+kernels also run under QEMU and Node.
+
+The following checks used the real checkpoints, which are not in the repository.
+
+Table: Checks against the reference implementations with real weights.
+
+| Check | Result |
+|:--------|:--------------|
+| Tokenizer token ids | Identical on 29,633 Gemma prompts, 29,633 Vigil inputs and 69 edge cases |
+| Gemma, unquantised, decision-token logits | Within $1.3 \times 10^{-5}$ over 8 prompts of 331 to 804 tokens; same top token |
+| Vigil in fp16, against the PyTorch model | Same flags on 100 inputs; probabilities within $1.2 \times 10^{-7}$ |
+
+No raw output of the checks in this table is kept with the project; the figures are those in the repository's design
+notes.
+
+These checks show that the architecture and the tokenizers are reproduced. They do not show that the Gemma configuration
+measured below, 4-bit weights with 8-bit inputs, reaches the same decisions as the unquantised model.
+
+# Performance
+
+**Nothing here was measured on a phone.** The timings and memory figures for Gemma and Vigil below were measured on
+2027-01-01 on a laptop with an AMD Ryzen 7 7730U, with four threads, on the CPU for every runtime. Their input was 30
+synthetic conversations from test sets never used in training. The ScoreRT figures among them come from the last build
+measured, after the final speed change. It predates the published commit, and its compute kernels have not changed since.
+Each runtime ran in its own process, and memory is the peak resident set of that process. The references were driven
+from Python, so their figures include the Python host (47 MiB for LiteRT-LM and 37 MiB for TensorFlow Lite before a
+model was loaded). The web, library-size and emulator figures at the end of this section have their own conditions. The
+benchmark scripts and raw outputs are not published.
+
+## Gemma 3 1B
+
+LiteRT-LM 0.21.0 [@litertlm] ran with greedy sampling and a new conversation for every check, so it reused no prompt
+between checks. Its two columns are the 4-bit and 8-bit builds of the same classifier.
+
+Table: Gemma 3 1B classifier (Horizon Mobile). Each value is the average of two or three runs, except the first-time
+loads in brackets, which are single runs. Within a run, the median and 90th percentile are over the checks after the first.
+
+| | ScoreRT Q4 | LiteRT-LM int4 | LiteRT-LM int8 |
+|:------------|------:|------:|------:|
+| Model file | 676 MiB | 568 MiB | 1,001 MiB |
+| Verdict, median / 90th percentile | 1.5 / 2.4 s | 4.2 / 5.2 s | 3.9 / 4.6 s |
+| First verdict after loading | 5.5 s | 7.6 s | 5.6 s |
+| Load (first time in brackets) | under 0.1 s | 2 s (4 s) | 1 s (1.6 s) |
+| Peak resident memory | 470 MiB | 1,305 MiB | 1,711 MiB |
+| Cache written next to the model | none | 542 MiB | 962 MiB |
+
+For each token it actually processed, ScoreRT was not faster: it ran at about 100 tokens a second, while LiteRT-LM's own
+prefill counter reported 105 to 107 for int4 and 132 for int8. Its later verdicts are quicker because it ran the model on about 165 new
+tokens per check, where LiteRT-LM processed about 370 prompt tokens and then generated the answer. The first verdict,
+with nothing to reuse, takes about as long as the int8 build's. We did not separate the effect of reusing the prefix
+from that of scoring the answers, and we did not measure LiteRT-LM with prompt reuse, so we do not know how much of the
+gap that would close.
+
+Most of ScoreRT's peak is the model file itself, mapped into memory, which the system can drop and read again. At the
+end of a run 436 MiB of its resident memory was backed by files; for LiteRT-LM int4 the figure was 711 MiB, with another
+594 MiB of private memory.
+
+## Vigil
+
+The reference is Vigil's released fp32 TensorFlow Lite file run with LiteRT 2.4.1 [@litert].
+
+Table: Vigil. Each value is the average of two runs; the median and 90th percentile are over all checks.
+
+| | ScoreRT fp16 | TensorFlow Lite fp32 |
+|:------------|------:|------:|
+| Model file | 626 MiB | 1,229 MiB |
+| Verdict, median / 90th percentile | 1.2 / 1.8 s | 1.5 / 1.6 s |
+| Peak resident memory | 326 MiB | 1,143 MiB |
+
+```{r performance, fig.cap="The verdict time and memory figures of the two tables as a chart. Bars are median verdict time and peak memory; the line and dot in the left column mark the 90th percentile. Laptop CPU, four threads."}
+d <- data.frame(
+  model = factor(rep(c("Gemma 3 1B", "Vigil"), c(3, 2)), levels = c("Gemma 3 1B", "Vigil")),
+  runtime = c("ScoreRT Q4", "LiteRT-LM int4", "LiteRT-LM int8", "ScoreRT fp16", "TFLite fp32"),
+  median = c(1.5, 4.2, 3.9, 1.2, 1.5), p90 = c(2.4, 5.2, 4.6, 1.8, 1.6),
+  memory = c(470, 1305, 1711, 326, 1143))
+d$runtime <- factor(d$runtime, levels = rev(d$runtime))
+d$ours <- startsWith(as.character(d$runtime), "ScoreRT")
+panels <- c("Verdict time (s)", "Peak resident memory (MiB)")
+long <- rbind(
+  data.frame(d[c("model", "runtime", "ours")], panel = panels[1], value = d$median, p90 = d$p90,
+             label = format(d$median, nsmall = 1)),
+  data.frame(d[c("model", "runtime", "ours")], panel = panels[2], value = d$memory, p90 = NA,
+             label = format(d$memory, big.mark = ",", trim = TRUE)))
+long$panel <- factor(long$panel, levels = panels)
+ggplot(long, aes(value, runtime, fill = ours)) +
+  geom_col(width = 0.62) +
+  geom_segment(aes(x = value, xend = p90, yend = runtime), linewidth = 0.5, colour = "#111318", na.rm = TRUE) +
+  geom_point(aes(x = p90), size = 1.6, colour = "#111318", na.rm = TRUE) +
+  geom_text(aes(x = 0, label = label), hjust = -0.2, size = 2.9, family = "Geist", colour = "#111318") +
+  facet_grid(model ~ panel, scales = "free", space = "free_y") +
+  scale_fill_manual(values = c(`TRUE` = "#ff4b1f", `FALSE` = "#c9c7c0"), guide = "none") +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.04))) +
+  labs(x = NULL, y = NULL) +
+  theme_minimal(base_size = 9.5, base_family = "Geist") +
+  theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank(),
+        strip.text.x = element_text(face = "bold", hjust = 0), strip.text.y = element_text(face = "bold", angle = 0),
+        axis.text.y = element_text(colour = "#111318"), panel.spacing = grid::unit(1.1, "lines"))
+```
+
+The flags matched TensorFlow Lite on all 30 conversations, with probabilities within 0.000005. ScoreRT's time grows with
+the length of the conversation, while the TensorFlow Lite file takes about the same time for any input: on the longest
+conversation here (360 tokens) ScoreRT took 2.7 s and TensorFlow Lite 1.5 s. The two store different weights, fp16 and
+fp32, which accounts for much of the difference in file size. In memory, TensorFlow Lite also held 573 MiB of private
+memory at the end of a run, against 12 MiB for ScoreRT, which reads its weights from the mapped file without copying
+them.
+
+## Web and library size
+
+In headless Chrome on the same laptop, with one thread, Gemma Q4 and a two-line chat, loading took 1.6 s from
+localhost (0.65 s from a copy in the browser's private file system), the first verdict 18 s and later ones about 2.7 s,
+with 698 MiB of WebAssembly memory. No raw output was kept of these web timings, of the emulator comparison below or of
+the cache sizes in the Gemma table; they are the figures recorded in the repository's README.
+
+In an Android release build, ScoreRT's native library is 1.0 MiB for arm64 and 1.2 MiB for x86_64. The LiteRT-LM
+0.21.0 libraries add 21.8 and 27.9 MiB.
+
+On x86 without AVX2, such as the Android emulator used here, ScoreRT falls back to scalar code and was several times
+slower than LiteRT-LM (a first verdict took 33 s against 9 s; thread counts were not matched).
+
+# Limitations
+
+- Alpha software. The interface and the model format can change, and it should not be used to make safety decisions.
+- CPU only: no GPU, NPU or TPU.
+- Two model families. No 32-bit Arm, and no kernels for Arm's `i8mm` extension.
+- Never run on a physical phone or on iOS, so there are no phone timings, memory figures or energy figures.
+- Agreement of decisions between the quantised and unquantised model is not established here.
+- Answer probabilities are not calibrated.
+- The real checkpoints are not part of the repository, and the benchmark scripts and raw outputs are not published.
+
+# Availability
+
+The source, its tests and the design notes are public on GitHub [@scorert]. The commit described here (ed3b23b) carries
+no licence. Model weights are not part of the repository and have their own terms: converted Gemma weights stay under the
+[Gemma Terms of Use](https://ai.google.dev/gemma/terms), and Vigil's are under the SafeCircle Research License.
+
+# References {-}
