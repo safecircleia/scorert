@@ -8,6 +8,7 @@ let package = Package(
     products: [.library(name: "ScoreRT", targets: ["ScoreRT"])],
     targets: [
         .binaryTarget(name: "CScoreRT", path: "ScoreRT.xcframework"),
-        .target(name: "ScoreRT", dependencies: ["CScoreRT"]),
+        .target(name: "ScoreRT", dependencies: ["CScoreRT"], linkerSettings: [.linkedLibrary("iconv")]),
+        .testTarget(name: "ScoreRTTests", dependencies: ["ScoreRT"]),
     ]
 )

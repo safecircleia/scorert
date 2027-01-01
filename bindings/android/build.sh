@@ -8,7 +8,7 @@ for pair in aarch64-linux-android:arm64-v8a x86_64-linux-android:x86_64; do
     target=${pair%:*}
     abi=${pair#*:}
     linker=CARGO_TARGET_$(echo "$target" | tr 'a-z-' 'A-Z_')_LINKER
-    env "$linker=$bin/${target}24-clang" cargo build --release --lib --target "$target"
+    env "$linker=$bin/${target}24-clang" cargo build --release --locked --lib --target "$target"
     mkdir -p "bindings/android/src/main/jniLibs/$abi"
     cp "target/$target/release/libscorert.so" "bindings/android/src/main/jniLibs/$abi/"
 done

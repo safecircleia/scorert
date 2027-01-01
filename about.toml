@@ -1,0 +1,17 @@
+# What `cargo about generate --locked about.hbs` accepts and covers. Keep in step with deny.toml.
+# Unicode-3.0 covers unicode-ident, which the derive macros use at build time.
+accepted = ["Apache-2.0", "MIT", "Unicode-3.0"]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "aarch64-linux-android",
+    "x86_64-linux-android",
+    "aarch64-apple-ios",
+    "aarch64-apple-ios-sim",
+    "x86_64-apple-ios",
+    "wasm32-unknown-unknown",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }
