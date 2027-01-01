@@ -4,8 +4,8 @@ ScoreRT belongs to the SafeCircle brand: ink on paper, with vermilion as the fie
 
 ## Mark
 
-An S built from three score bars. The middle bar is the chosen answer. It keeps SafeCircle's corner rule: the
-top-left and bottom-right corners are round, the other two square.
+A decision path that forks and picks one branch; the dot is the choice. It sits on a tile that keeps
+SafeCircle's corner rule: the top-left and bottom-right corners are round, the other two square.
 
 | File | Use |
 |---|---|
