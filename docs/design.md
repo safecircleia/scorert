@@ -147,8 +147,7 @@ any slice.
 ## GPU
 
 Built with the `gpu` cargo feature and turned on per engine with the option `gpu`. Compute shaders run through
-[wgpu](https://github.com/gfx-rs/wgpu): Vulkan (Android, Linux, Windows), Metal (iOS, macOS) and DirectX 12
-(Windows). Not the browser yet.
+[wgpu](https://github.com/gfx-rs/wgpu): Vulkan on Android and Linux, Metal on iOS and macOS. Not in the browser yet.
 
 - **What runs there.** The transformer layers of both models, for every forward of two tokens or more. Single-token
   steps of text generation, the embedding lookup, the final norm, the output rows and Vigil's decision head stay on
@@ -156,15 +155,22 @@ Built with the `gpu` cargo feature and turned on per engine with the option `gpu
 - **Numbers.** Activations are f32, as in `precise` mode. Q4 (Gemma) and fp16 (Vigil) weights are read by the
   shaders as stored in the file. The shaders carry the CPU's approximations of exp, tanh and erf, and the RoPE sines
   and cosines are computed on the CPU and uploaded, because shading languages bound their precision loosely.
-- **Memory.** The weights are copied to GPU memory once and the mapped pages they came from are released. The CPU's
-  key/value cache stays the only lasting one: the GPU holds a copy for the length of one request.
+- **Matrix products** are where the time goes. Each invocation takes 8, 16 or 32 inputs of a row, more for larger
+  matrices with more inputs. A matrix with few rows also splits each row's columns across workgroups and adds the
+  partial sums in a second pass: without that, the test GPU ran short, wide matrices at about a seventh of the speed
+  of tall ones.
+- **Self-check.** When the model is opened, fixed inputs run on the CPU and then on the GPU; if the results differ,
+  the GPU is not used. Between them the inputs reach every matrix product kernel a request can.
+- **Memory.** The weights are copied to GPU memory once, layer by layer, and each layer's mapped pages are released
+  as it goes, so that the two copies are not both in memory. Work is submitted a layer at a time, with at most one
+  more waiting. The CPU's key/value cache stays the only lasting one: the GPU holds a copy for one request.
 - **Falling back.** A model or machine the backend cannot run (no adapter, a software adapter, other weight types),
-  a driver error, a lost device or an output that is not a number or all zeros turns the GPU off for that engine;
-  the request is finished on the CPU. `info` says which backend is in use and why not the GPU.
-- **Self-check.** When the model is opened, a short fixed prompt runs on both the CPU and the GPU. If they differ, the
-  GPU is not used.
+  a driver error, a lost device, 30 seconds without an answer or an output that is not a number or all zeros turns
+  the GPU off for that engine. The request is finished on the CPU, the GPU's copy of the weights is freed, and
+  `info` says why.
 - **Privacy.** Every GPU buffer that held activations, keys or values is cleared when the request ends. Copies that
   the graphics driver makes in flight are out of ScoreRT's reach.
+- **Tuned on one GPU.** The kernel choices were measured on an AMD integrated GPU. Phone GPUs may want others.
 
 ## Platforms
 
