@@ -17,7 +17,8 @@ Runs Gemma 3 chat classifiers and the Vigil risk classifier on the CPU, for Andr
 
 > [!WARNING]
 > **ScoreRT is alpha software.** The API and the model file format can change without notice. No app uses it
-> yet, it has never run on a physical phone or on iOS, and it should not be used to make safety decisions.
+> yet, it has never run on a physical phone, on iOS it has run only in a simulator, and it should not be used to
+> make safety decisions.
 
 ## Why
 
@@ -161,13 +162,12 @@ release build; ScoreRT's library is 1.0 and 1.2 MiB.
 - CPU only; no GPU, NPU or TPU.
 - Two model families: Gemma 3 text, and ModernBERT with Vigil's head. It is not a general runtime.
 - No 32-bit Arm.
-- Run so far on an x86_64 Linux desktop, headless Chrome on it, and an x86_64 Android emulator. The Arm kernels
-  have only run under QEMU, so there are no phone figures.
+- Run so far on an x86_64 Linux desktop, headless Chrome on it, an x86_64 Android emulator and, in CI, Arm Linux,
+  Apple silicon Macs and the iOS simulator. Never on a phone, so there are no phone figures.
 - x86 without AVX2, such as that emulator, falls back to scalar code and is several times slower than
   LiteRT-LM (a first verdict took 33 s against 9 s; thread counts were not matched).
 - No i8mm kernels yet.
-- iOS has never run. The Rust library builds, but the framework needs a Mac and the Swift wrapper has never
-  been compiled.
+- On iOS it has run only in the simulator, in CI: the Swift package loads the test model and classifies.
 
 ## Development
 
