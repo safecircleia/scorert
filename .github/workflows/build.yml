@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # The toolchain of the published files. Fixed, as the other build tools are, so that a tag builds what CI tested.
+  RUST: '1.101'
+
 defaults:
   run:
     shell: bash
@@ -22,7 +26,7 @@ jobs:
           persist-credentials: false
       - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
         with:
-          tool: cargo-about
+          tool: cargo-about@0.9.3
       - run: cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -36,9 +40,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Old images, so that the binaries also run on older systems.
-          - { os: ubuntu-22.04, name: linux-x86_64, library: libscorert.so }
-          - { os: ubuntu-22.04-arm, name: linux-aarch64, library: libscorert.so }
+          # The Linux binaries need the glibc of the image that built them, or a newer one: 2.39 here.
+          - { os: ubuntu-24.04, name: linux-x86_64, library: libscorert.so }
+          - { os: ubuntu-24.04-arm, name: linux-aarch64, library: libscorert.so }
           - { os: macos-26, name: macos-aarch64, library: libscorert.dylib }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -49,7 +53,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: licences
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
       - run: cargo build --release --locked
       - name: Smoke test
         run: |
@@ -80,7 +84,7 @@ jobs:
         with:
           name: licences
       - run: |
-          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
           rustup target add aarch64-linux-android x86_64-linux-android
       - run: bindings/android/build.sh
       - name: Package
@@ -107,7 +111,7 @@ jobs:
         with:
           name: licences
       - run: |
-          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
       - run: bindings/ios/build-xcframework.sh
       - name: Package
@@ -136,9 +140,9 @@ jobs:
           name: licences
       - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
         with:
-          tool: wasm-pack
+          tool: wasm-pack@0.15.2
       - run: |
-          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
           rustup target add wasm32-unknown-unknown
       - run: bindings/web/build.sh
       - name: Package

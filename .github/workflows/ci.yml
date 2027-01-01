@@ -90,6 +90,8 @@ jobs:
   android:
     name: Android ${{ matrix.api }} emulator
     needs: build
+    # One platform's failed build must not hide the results of the others.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -126,6 +128,7 @@ jobs:
   ios:
     name: iOS simulator
     needs: build
+    if: ${{ !cancelled() }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -151,6 +154,7 @@ jobs:
   web:
     name: headless Chrome
     needs: build
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

@@ -111,6 +111,11 @@ reports `truncated` the same way.
 | Web | `bindings/web/build.sh` (needs wasm-pack), then `load(await fetch(url))` inside a Web Worker. Serve the model uncompressed, with `Content-Length`. Single thread; the whole model sits in wasm memory, which a phone browser may refuse. |
 | C | [include/scorert.h](include/scorert.h) |
 
+**Releases.** A tag `vX.Y.Z` publishes a pre-release with an archive for each platform above, and the command line
+and C library for Linux (x86_64 and arm64, glibc 2.39 or newer) and macOS (Apple silicon). Each comes with a
+SHA-256 sum and signed build provenance: `gh attestation verify FILE --repo safecircleia/scorert`. No release has
+been published yet.
+
 ## Performance
 
 Measured on 2027-01-01 on a desktop Ryzen 7 7730U with four threads, **not on a phone**, on the CPU on both
