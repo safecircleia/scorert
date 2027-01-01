@@ -81,7 +81,10 @@ def quant_q8(w: np.ndarray) -> tuple:
 
 
 def quant_q4(w: np.ndarray) -> tuple:
-    """32-value blocks, ggml Q4_0 layout: value = (nibble - 8) * scale, element j low, j+16 high."""
+    """32-value blocks, ggml Q4_0 layout: value = (nibble - 8) * scale, element j low, j+16 high.
+
+    Follows ggml's quantize_row_q4_0_ref (MIT; see NOTICE).
+    """
     rows, cols = w.shape
     if cols % 32:
         fail(f"q4 needs a multiple of 32 columns, got {cols}")
