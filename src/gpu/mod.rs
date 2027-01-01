@@ -467,6 +467,8 @@ pub fn for_test() -> Option<Arc<Gpu>> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::container::{Backing, Container};
     use crate::pool::Pool;
@@ -500,6 +502,28 @@ mod tests {
         let mut backing = Backing::owned(file.len());
         backing.bytes_mut().unwrap().copy_from_slice(&file);
         Matrix::load(&Container::new(backing).unwrap(), "w", rows, cols).unwrap()
+    }
+
+    #[test]
+    fn the_start_up_checks_use_every_product_kernel_a_request_can() {
+        // Rows and columns of each matrix of a layer, and the longest input the kernels see at once.
+        let gemma = [(1024, 1152), (256, 1152), (1152, 1024), (6912, 1152), (1152, 6912)];
+        let vigil = [(2304, 768), (768, 768), (768, 1152)];
+        for (format, shapes, probe, longest) in
+            [(Format::Q4, &gemma[..], &crate::gemma::PROBE[..], 64), (Format::F16, &vigil, &crate::vigil::PROBE, 8192)]
+        {
+            let kernels = |lengths: &mut dyn Iterator<Item = usize>| -> BTreeSet<(usize, bool)> {
+                lengths
+                    .flat_map(|n| {
+                        shapes.iter().map(move |&(rows, cols)| {
+                            let (tile, parts) = plan(format, rows, cols / 32, n);
+                            (tile, parts > 1)
+                        })
+                    })
+                    .collect()
+            };
+            assert_eq!(kernels(&mut probe.iter().copied()), kernels(&mut (1..=longest)), "{format:?}");
+        }
     }
 
     #[test]

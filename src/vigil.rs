@@ -13,6 +13,8 @@ use crate::{Error, Result};
 
 #[cfg(feature = "gpu")]
 mod gpu;
+#[cfg(all(test, feature = "gpu"))]
+pub use gpu::PROBE;
 
 #[derive(Deserialize)]
 struct Config {
@@ -116,6 +118,19 @@ pub struct Vigil {
     spec: Spec,
     #[cfg(feature = "gpu")]
     gpu: Option<gpu::Net>,
+}
+
+#[cfg(feature = "gpu")]
+impl Vigil {
+    /// Gives back the GPU's copy of the weights.
+    pub fn drop_gpu(&mut self) {
+        self.gpu = None;
+    }
+
+    #[cfg(test)]
+    pub fn on_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
 }
 
 impl Vigil {

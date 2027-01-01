@@ -62,6 +62,10 @@ impl Drop for Buffers {
     }
 }
 
+/// The input lengths of the start-up check: one longer than a chunk of queries and than a sliding window, and a short
+/// one. Between them they use every product kernel that an input can.
+pub const PROBE: [usize; 2] = [CHUNK + 9, 20];
+
 impl Net {
     /// Uploads the encoder of `model`, then checks that the GPU computes what the CPU does.
     pub fn new(gpu: Arc<Gpu>, model: &Vigil, pool: &Pool) -> Result<Self, String> {
@@ -73,11 +77,11 @@ impl Net {
         if model.layers.iter().flat_map(matrices).any(|m| m.raw().is_none()) {
             return Err("the GPU reads only Q4 and fp16 weights".to_owned());
         }
-        // A fixed input, longer than a chunk and than a sliding window. As in Gemma, the CPU runs it first and each
-        // layer's weights are dropped from this process as they are uploaded.
-        let ids: Vec<u32> = (0..CHUNK as u32 + 9).map(|i| (i * 7 + 3) % cfg.vocab as u32).collect();
-        let input = model.embedded(&ids);
-        let want = model.encode_cpu(input.clone(), pool);
+        // Fixed inputs. As in Gemma, the CPU runs them first and each layer's weights are dropped from this process as
+        // they are uploaded.
+        let inputs =
+            PROBE.map(|n| model.embedded(&(0..n as u32).map(|i| (i * 7 + 3) % cfg.vocab as u32).collect::<Vec<_>>()));
+        let want = inputs.each_ref().map(|x| model.encode_cpu(x.clone(), pool));
         model.layers.iter().for_each(release);
         let mut layers = Vec::with_capacity(model.layers.len());
         for layer in &model.layers {
@@ -93,8 +97,10 @@ impl Net {
         let (_, mut norms) = gpu.layer(&[], &[&model.final_norm])?;
         let final_norm = norms.pop().ok_or("a tensor is missing")?;
         let net = Net { gpu, layers, final_norm };
-        if !crate::gpu::agree(&want, &net.encode(model, &input)?) {
-            return Err("the GPU's results differ from the CPU's".to_owned());
+        for (x, want) in inputs.iter().zip(&want) {
+            if !crate::gpu::agree(want, &net.encode(model, x)?) {
+                return Err("the GPU's results differ from the CPU's".to_owned());
+            }
         }
         Ok(net)
     }

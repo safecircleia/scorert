@@ -500,7 +500,25 @@ impl Engine {
                 json!({"ok": false, "error": "internal error"})
             }
         };
+        #[cfg(feature = "gpu")]
+        self.drop_failed_gpu();
         response.to_string()
+    }
+
+    /// A GPU that has failed gives back its copy of the weights: the CPU is paging its own in again.
+    #[cfg(feature = "gpu")]
+    fn drop_failed_gpu(&mut self) {
+        if let Accelerator::Gpu(gpu) = &self.accelerator
+            && gpu.failure().is_some()
+        {
+            match &mut self.model {
+                Model::Gemma { net, cache, .. } => {
+                    cache.drop_gpu();
+                    net.drop_gpu();
+                }
+                Model::Vigil(vigil) => vigil.drop_gpu(),
+            }
+        }
     }
 
     fn reset(&mut self) {

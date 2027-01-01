@@ -10,6 +10,8 @@ use crate::{Error, Result};
 
 #[cfg(feature = "gpu")]
 mod gpu;
+#[cfg(all(test, feature = "gpu"))]
+pub use gpu::PROBE;
 
 /// Tokens run at once during prefill; bounds the size of the activation buffers.
 const BATCH: usize = 64;
@@ -102,6 +104,12 @@ impl Cache {
         }
     }
 
+    /// Gives back the GPU's copy of the keys and values.
+    #[cfg(feature = "gpu")]
+    pub fn drop_gpu(&mut self) {
+        self.gpu = None;
+    }
+
     /// Whether the GPU holds a copy of the keys and values.
     #[cfg(all(test, feature = "gpu"))]
     pub fn on_gpu(&self) -> bool {
@@ -141,6 +149,19 @@ pub struct Gemma {
     /// The layers on the GPU, when the engine asks for it and it works.
     #[cfg(feature = "gpu")]
     gpu: Option<gpu::Net>,
+}
+
+#[cfg(feature = "gpu")]
+impl Gemma {
+    /// Gives back the GPU's copy of the weights.
+    pub fn drop_gpu(&mut self) {
+        self.gpu = None;
+    }
+
+    #[cfg(test)]
+    pub fn on_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
 }
 
 impl Gemma {

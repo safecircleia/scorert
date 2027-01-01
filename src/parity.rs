@@ -521,6 +521,30 @@ mod gpu {
             }
             let info = run(&mut engine, json!({"op": "info"}));
             assert_eq!((&info["backend"], &info["gpu_error"]), (&json!("cpu"), &json!("injected failure")));
+            let freed = match &engine.model {
+                Model::Gemma { net, .. } => !net.on_gpu(),
+                Model::Vigil(vigil) => !vigil.on_gpu(),
+            };
+            assert!(freed, "{name}: the GPU still holds the weights");
+        }
+    }
+
+    #[test]
+    fn a_model_held_in_memory_survives_the_fallback() {
+        // Unlike a file's, its pages cannot be dropped after the upload: they would come back as zeros.
+        for name in ["tiny-gemma-q4.scorert", "tiny-vigil.scorert"] {
+            let Some(mut mapped) = open_gpu(name) else { return };
+            let options = Options { gpu: true, precise: true, threads: 2, ..Options::default() };
+            let bytes = std::fs::read(fixture(name)).unwrap();
+            let mut engine = Engine::from_backing(in_memory(&bytes), options).unwrap();
+            let request = json!({"op": "classify", "text": "c: hello the cat"});
+            let want = run(&mut mapped, request.clone());
+            gpu_of(&engine).fail("injected failure");
+            let got = run(&mut engine, request);
+            for key in ["answer", "flags"] {
+                assert_eq!(got[key], want[key], "{name}");
+            }
+            assert_eq!(gpu_of(&engine).failure(), Some("injected failure"));
         }
     }
 

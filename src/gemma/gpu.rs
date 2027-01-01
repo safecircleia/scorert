@@ -87,6 +87,9 @@ impl Drop for Session {
     }
 }
 
+/// The forwards of the start-up check. Between them they use every product kernel that a forward can.
+pub const PROBE: [usize; 3] = [64, 9, 3];
+
 impl Net {
     /// Uploads the layers of `model`, then checks that the GPU computes what the CPU does.
     pub fn new(gpu: Arc<Gpu>, model: &Gemma, pool: &Pool) -> Result<Self, String> {
@@ -97,9 +100,15 @@ impl Net {
         if model.layers.iter().flat_map(matrices).any(|m| m.raw().is_none()) {
             return Err("the GPU reads only Q4 and fp16 weights".to_owned());
         }
-        // A fixed prompt, in two forwards that cover both kernel widths and reuse the cache.
-        let tokens: Vec<u32> = (0..36).map(|i| (i * 7 + 3) % cfg.vocab as u32).collect();
-        let prompt = [&tokens[..33], &tokens[33..]];
+        // A fixed prompt, whose later forwards reuse the cache.
+        let total = PROBE.iter().sum::<usize>() as u32;
+        let tokens: Vec<u32> = (0..total).map(|i| (i * 7 + 3) % cfg.vocab as u32).collect();
+        let mut rest = &tokens[..];
+        let prompt = PROBE.map(|len| {
+            let (part, after) = rest.split_at(len);
+            rest = after;
+            part
+        });
         // The CPU runs it before anything goes to the GPU: it reads every weight, and each layer's are dropped from
         // this process as they are uploaded, so that the two copies are never both in memory.
         let mut cache = model.new_cache();
