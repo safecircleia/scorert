@@ -107,7 +107,7 @@ reports `truncated` the same way.
 | Platform | How |
 |---|---|
 | Android 7+ (arm64-v8a, x86_64) | `rustup target add aarch64-linux-android x86_64-linux-android`, then `ANDROID_NDK_HOME=… bindings/android/build.sh`, then `ScoreRT.open(path).use { it.run(request) }` from Kotlin. `bindings/android/smoke.sh MODEL` runs it on a device or emulator and also needs `ANDROID_HOME`, `adb` and `kotlinc`. |
-| iOS 15+ | On a Mac with Xcode: `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`, then `bindings/ios/build-xcframework.sh`, then add the Swift package. |
+| iOS 15+ | On a Mac with Xcode: `rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios`, then `bindings/ios/build-xcframework.sh`, then add the Swift package. |
 | Web | `bindings/web/build.sh` (needs wasm-pack), then `load(await fetch(url))` inside a Web Worker. Serve the model uncompressed, with `Content-Length`. Single thread; the whole model sits in wasm memory, which a phone browser may refuse. |
 | C | [include/scorert.h](include/scorert.h) |
 

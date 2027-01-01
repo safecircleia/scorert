@@ -7,7 +7,8 @@ export IPHONEOS_DEPLOYMENT_TARGET=15.0
 headers=$(mktemp -d)
 simulator=$(mktemp -d)
 trap 'rm -rf "$headers" "$simulator"' EXIT
-cp include/scorert.h bindings/ios/module.modulemap "$headers/"
+# The module map is not next to Package.swift: SwiftPM would take the folder for a system library and ignore its targets.
+cp include/scorert.h bindings/ios/Headers/module.modulemap "$headers/"
 for target in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
     cargo rustc --release --locked --lib --target "$target" --crate-type staticlib
 done
