@@ -129,6 +129,20 @@ any slice.
   dequantized weights).
 - Vigil stays fp16, as published (lossless).
 
+## Threads
+
+Phones mix fast and slow cores, and Android moves threads between them. Two rules came out of timing on physical
+phones (`scripts/devices.sh`):
+
+- A request runs inside the thread pool. Handing each matrix product to the pool from the caller's thread put the
+  caller and the workers to sleep between products, and on a phone with two fast cores two threads were then slower
+  than one.
+- Products are split into many small chunks, each a job of its own, so that a slow core holds up the rest by one
+  small chunk at most.
+
+The default stays at four threads: eight were faster on most phones tried and slower on one, and cost more CPU
+time.
+
 ## Platforms
 
 - One Rust crate. Core has no C/C++ dependencies.

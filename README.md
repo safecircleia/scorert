@@ -17,8 +17,7 @@ Runs Gemma 3 chat classifiers and the Vigil risk classifier on the CPU, for Andr
 
 > [!WARNING]
 > **ScoreRT is alpha software.** The API and the model file format can change without notice. No app uses it
-> yet, it has never run on a physical phone, on iOS it has run only in a simulator, and it should not be used to
-> make safety decisions.
+> yet, on iOS it has run only in a simulator, and it should not be used to make safety decisions.
 
 ## Why
 
@@ -94,7 +93,7 @@ fields are left out.
 
 | Option | Meaning |
 |---|---|
-| `threads` | Default: up to four |
+| `threads` | Default: up to four. Some phones are faster with more, some slower: see [Performance](#performance) |
 | `precise` | f32 activations instead of int8 |
 | `max_context` | Gemma only, in tokens. Default 4096, at most 32,768 |
 
@@ -119,8 +118,8 @@ been published yet.
 
 ## Performance
 
-Measured on 2027-01-01 on a desktop Ryzen 7 7730U with four threads, **not on a phone**, on the CPU on both
-sides, over 30 held-out synthetic chats. The references are Google's
+Measured on 2027-01-01 on a desktop Ryzen 7 7730U with four threads, **not on a phone** (phone timings are
+further down), on the CPU on both sides, over 30 held-out synthetic chats. The references are Google's
 [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) 0.21.0 (greedy, a new conversation per check) and
 Vigil's TFLite fp32 file with [LiteRT](https://github.com/google-ai-edge/LiteRT) 2.4.1.
 
@@ -151,6 +150,28 @@ Flags matched TFLite on every chat tested, with probabilities within 0.000005. S
 conversation and the TFLite file's does not: a full 512-token window takes about 3.0 s in ScoreRT and 1.4 s in
 TFLite.
 
+**Android phones** (ScoreRT alone, default threads, the same 30 chats). One run per phone on 2027-01-01, on
+physical phones rented from Google's Developer Device Platform, with the model file already in the file cache.
+Times are per verdict, median / 90th percentile; the first one also computes the system prompt.
+
+| Phone | Chip | Gemma q4 | Gemma first verdict | Vigil |
+|---|---|---|---|---|
+| Galaxy S25, Android 16 | Snapdragon 8 Elite | 1.5 / 2.1 s | 3.8 s | 1.8 / 2.1 s |
+| Pixel 10, Android 16 | Tensor G5 | 2.0 / 3.1 s | 8.0 s | 1.9 / 2.6 s |
+| Pixel 6, Android 13 | Tensor | 2.7 / 4.2 s | 9.0 s | 2.9 / 3.9 s |
+| Pixel 5, Android 11 | Snapdragon 765G | 4.9 / 7.6 s | 17 s | 5.4 / 7.8 s |
+| Galaxy A15 5G, Android 16 | Dimensity 6100+ | 5.1 / 7.8 s | 18 s | 5.5 / 8.1 s |
+| Moto G05, Android 15 | Helio G81 | 8.9 / 14 s | 30 s | 10 / 15 s |
+
+An older Fujitsu F-01L (Android 8.1, no dot-product instructions), on the first ten of those chats, took 14 s
+per Gemma verdict at the median (57 s for the first) and 17 s per Vigil verdict. Every phone made the same
+decisions as the desktop on every chat it ran, and passed the parity tests and a check of the Kotlin binding.
+Peak resident memory was at most 480 MiB for Gemma and 330 MiB for Vigil.
+
+Eight threads (`{"threads": 8}`), compared with the default on five of the chats, took 0.6 to 0.9 times as long
+per Gemma verdict on six of the seven phones and 1.45 times as long on the Pixel 10; for Vigil the range was 0.6
+to 1.1. They used up to 1.4 times the CPU time where that was measured, so try it on your own phones first.
+
 **Web** (headless Chrome, one thread, Gemma q4, a two-line chat): load 1.6 s over localhost (0.65 s from a copy
 in OPFS), first verdict 18 s, later ones about 2.7 s, 698 MiB of wasm memory.
 
@@ -162,8 +183,8 @@ release build; ScoreRT's library is 1.0 and 1.2 MiB.
 - CPU only; no GPU, NPU or TPU.
 - Two model families: Gemma 3 text, and ModernBERT with Vigil's head. It is not a general runtime.
 - No 32-bit Arm.
-- Run so far on an x86_64 Linux desktop, headless Chrome on it, an x86_64 Android emulator and, in CI, Arm Linux,
-  Apple silicon Macs and the iOS simulator. Never on a phone, so there are no phone figures.
+- Run so far on an x86_64 Linux desktop, headless Chrome on it, an x86_64 Android emulator, seven arm64 Android
+  phones and, in CI, Arm Linux, Apple silicon Macs and the iOS simulator.
 - x86 without AVX2, such as that emulator, falls back to scalar code and is several times slower than
   LiteRT-LM (a first verdict took 33 s against 9 s; thread counts were not matched).
 - No i8mm kernels yet.
@@ -174,6 +195,8 @@ release build; ScoreRT's library is 1.0 and 1.2 MiB.
 ```sh
 cargo test --release
 cargo test --release --target aarch64-unknown-linux-musl               # NEON kernels under QEMU
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER='qemu-aarch64 -cpu cortex-a53' \
+    cargo test --release --target aarch64-unknown-linux-musl           # the same without dot product
 cargo test --release --target wasm32-wasip1 --no-default-features      # wasm kernels under Node
 ```
 
@@ -181,6 +204,12 @@ cargo test --release --target wasm32-wasip1 --no-default-features      # wasm ke
 with the reference implementations. Both need more than numpy (PyTorch, transformers, and for
 Vigil the `laya` package); their first lines say what. [docs/design.md](docs/design.md) explains how the pieces work and what they
 had to pass.
+
+**Physical phones.** `scripts/devices.sh OUT_DIR redfin-30,pa1q-36 requests.jsonl model.scorert` runs the tests,
+the Kotlin binding and timed requests on phones rented through Google's
+[Developer Device Platform](https://cloud.google.com/products/developer-device-platform), and fails if a phone
+decides differently from this machine. It bills your Google Cloud project per device-minute; the first lines of
+the script list what else it needs.
 
 Contributions follow the [SafeCircle contributing guide](https://github.com/safecircleia/.github/blob/main/CONTRIBUTING.md).
 
