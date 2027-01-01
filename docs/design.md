@@ -168,8 +168,9 @@ Built with the `gpu` cargo feature and turned on per engine with the option `gpu
   a driver error, a lost device, 30 seconds without an answer or an output that is not a number or all zeros turns
   the GPU off for that engine. The request is finished on the CPU, the GPU's copy of the weights is freed, and
   `info` says why.
-- **Privacy.** Every GPU buffer that held activations, keys or values is cleared when the request ends. Copies that
-  the graphics driver makes in flight are out of ScoreRT's reach.
+- **Privacy.** Every GPU buffer that held activations, keys or values is zeroed when its request ends; once a GPU
+  has failed, that cannot be guaranteed. Copies that wgpu and the graphics driver make in flight are out of
+  ScoreRT's reach.
 - **Tuned on one GPU.** The kernel choices were measured on an AMD integrated GPU. Phone GPUs may want others.
 
 ## Platforms

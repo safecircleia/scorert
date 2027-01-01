@@ -161,6 +161,18 @@ impl Net {
         Ok(net)
     }
 
+    /// Whether the device takes the buffers and dispatches of a cache with room for `tokens`. If not, the CPU runs the
+    /// forward: nothing is wrong with the GPU.
+    pub fn fits(&self, model: &Gemma, tokens: usize) -> bool {
+        let (cfg, limits) = (&model.cfg, self.gpu.device.limits());
+        let capacity = tokens.next_multiple_of(64);
+        // The largest bindings are the keys and the scores; the longest dispatch is the scores'.
+        let floats = capacity * (cfg.kv_heads * cfg.head_dim).max(BATCH * cfg.heads);
+        let groups = (BATCH * cfg.heads * capacity.div_ceil(4)).div_ceil(64);
+        4 * floats as u64 <= limits.max_storage_buffer_binding_size
+            && groups <= limits.max_compute_workgroups_per_dimension as usize
+    }
+
     /// As `Gemma::forward`, with the layers on the GPU. On an error the cache holds a part of `tokens`.
     pub fn forward(&self, model: &Gemma, tokens: &[u32], cache: &mut Cache, all: bool) -> Result<Vec<f32>, String> {
         let needed = cache.len() + tokens.len();

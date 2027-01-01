@@ -77,6 +77,16 @@ impl Net {
         if model.layers.iter().flat_map(matrices).any(|m| m.raw().is_none()) {
             return Err("the GPU reads only Q4 and fp16 weights".to_owned());
         }
+        // The largest binding and the longest dispatch, at the longest input.
+        let (n, limits) = (model.spec.seq_len, gpu.device.limits());
+        let floats = (n * (3 * cfg.hidden).max(2 * cfg.intermediate)).max(CHUNK * cfg.heads * n.next_multiple_of(4));
+        let scores = CHUNK * cfg.heads * n.div_ceil(4);
+        let groups = (n * cfg.hidden.max(cfg.intermediate) / 4).max(scores).div_ceil(64);
+        if 4 * floats as u64 > limits.max_storage_buffer_binding_size
+            || groups > limits.max_compute_workgroups_per_dimension as usize
+        {
+            return Err("the model's longest inputs do not fit this GPU".to_owned());
+        }
         // Fixed inputs. As in Gemma, the CPU runs them first and each layer's weights are dropped from this process as
         // they are uploaded.
         let inputs =

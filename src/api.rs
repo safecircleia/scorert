@@ -501,23 +501,24 @@ impl Engine {
             }
         };
         #[cfg(feature = "gpu")]
-        self.drop_failed_gpu();
+        self.release_gpu();
         response.to_string()
     }
 
-    /// A GPU that has failed gives back its copy of the weights: the CPU is paging its own in again.
+    /// What the GPU does not keep past a request: its copy of the keys and values (the rest of a stream is single
+    /// tokens, on the CPU) and, once it has failed, its copy of the weights (the CPU is paging its own in again).
     #[cfg(feature = "gpu")]
-    fn drop_failed_gpu(&mut self) {
-        if let Accelerator::Gpu(gpu) = &self.accelerator
-            && gpu.failure().is_some()
-        {
-            match &mut self.model {
-                Model::Gemma { net, cache, .. } => {
-                    cache.drop_gpu();
+    fn release_gpu(&mut self) {
+        let failed = matches!(&self.accelerator, Accelerator::Gpu(gpu) if gpu.failure().is_some());
+        match &mut self.model {
+            Model::Gemma { net, cache, .. } => {
+                cache.drop_gpu();
+                if failed {
                     net.drop_gpu();
                 }
-                Model::Vigil(vigil) => vigil.drop_gpu(),
             }
+            Model::Vigil(vigil) if failed => vigil.drop_gpu(),
+            Model::Vigil(_) => {}
         }
     }
 

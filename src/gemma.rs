@@ -162,6 +162,11 @@ impl Gemma {
     pub fn on_gpu(&self) -> bool {
         self.gpu.is_some()
     }
+
+    #[cfg(test)]
+    pub fn gpu_fits(&self, tokens: usize) -> bool {
+        self.gpu.as_ref().is_some_and(|net| net.fits(self, tokens))
+    }
 }
 
 impl Gemma {
@@ -256,6 +261,7 @@ impl Gemma {
         if let Some(net) = &self.gpu
             && tokens.len() > 1
             && net.gpu.failure().is_none()
+            && net.fits(self, cache.room.max(cache.len() + tokens.len()))
         {
             let start = cache.len();
             match net.forward(self, tokens, cache, all) {

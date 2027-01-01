@@ -493,6 +493,15 @@ mod gpu {
     }
 
     #[test]
+    fn a_cache_too_large_for_the_gpu_runs_on_the_cpu() {
+        let Some(engine) = open_gpu("tiny-gemma-q4.scorert") else { return };
+        let Model::Gemma { net, .. } = &engine.model else { panic!() };
+        // Four heads: past 65,535 keys their scores take more workgroups than one dispatch has.
+        assert!(net.gpu_fits(4096));
+        assert!(!net.gpu_fits(100_000));
+    }
+
+    #[test]
     fn weights_the_gpu_cannot_read_stay_on_the_cpu() {
         if for_test().is_none() {
             return;
@@ -574,16 +583,20 @@ mod gpu {
             let Model::Gemma { cache, .. } = &engine.model else { panic!() };
             cache.on_gpu()
         };
-        run(&mut engine, json!({"op": "classify", "text": "c: hello"}));
-        assert!(!on_gpu(&engine));
-        // A stream is one request: the copy lasts until it ends.
-        let start = json!({"op": "generate", "user": "the cat sat", "max_tokens": 6, "stream": true});
-        let mut chunk = run(&mut engine, start);
-        assert!(on_gpu(&engine), "the prompt runs on the GPU");
-        while chunk["done"] == false {
-            chunk = run(&mut engine, json!({"op": "next", "stream": chunk["stream"]}));
+        // A classification and the first reply of a stream both read from the GPU, and neither leaves a copy there.
+        for request in [
+            json!({"op": "classify", "text": "c: hello"}),
+            json!({"op": "generate", "user": "the cat sat", "max_tokens": 6, "stream": true}),
+        ] {
+            gpu_of(&engine).reads_left.store(100, Relaxed);
+            let mut reply = run(&mut engine, request);
+            assert!(gpu_of(&engine).reads_left.load(Relaxed) < 100, "the prompt runs on the GPU");
+            assert!(!on_gpu(&engine), "{reply}");
+            while reply["done"] == false {
+                reply = run(&mut engine, json!({"op": "next", "stream": reply["stream"]}));
+                assert!(!on_gpu(&engine));
+            }
         }
-        assert!(!on_gpu(&engine));
         assert_eq!(gpu_of(&engine).failure(), None);
     }
 }
