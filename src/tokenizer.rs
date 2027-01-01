@@ -56,7 +56,7 @@ impl Tokenizer {
             || !sorted.iter().all(in_vocab)
             || !byte_ids.iter().all(|id| *id == NO_TOKEN || in_vocab(id))
             || !added.iter().all(in_vocab)
-            || !merges.chunks_exact(4).all(|m| in_vocab(&m[3]))
+            || !merges.as_chunks::<4>().0.iter().all(|m| in_vocab(&m[3]))
             || !in_vocab(&unk)
         {
             return Err(bad());

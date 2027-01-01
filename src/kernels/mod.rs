@@ -133,7 +133,7 @@ multiversioned! {
     /// Symmetric int8 quantization of each block of `x`, into [-127, 127]. A block with a NaN gets a
     /// NaN scale, so that the NaN reaches the output instead of turning into a number.
     pub fn quantize(x: &[f32], q: &mut [i8], scales: &mut [f32]) {
-        for ((x, q), scale) in x.chunks_exact(BLOCK).zip(q.chunks_exact_mut(BLOCK)).zip(scales) {
+        for ((x, q), scale) in x.as_chunks::<BLOCK>().0.iter().zip(q.as_chunks_mut::<BLOCK>().0).zip(scales) {
             let (mut max, mut nan) = (0.0f32, false);
             for v in x {
                 max = max.max(v.abs());

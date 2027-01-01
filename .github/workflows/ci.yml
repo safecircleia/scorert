@@ -26,8 +26,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # A fixed version, so that a new Rust release's lints cannot fail unrelated pull requests.
       - run: |
-          rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+          rustup toolchain install 1.101 --profile minimal -c clippy,rustfmt && rustup default 1.101
           rustup target add aarch64-linux-android x86_64-linux-android wasm32-unknown-unknown wasm32-wasip1
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
