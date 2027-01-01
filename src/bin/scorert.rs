@@ -1,10 +1,10 @@
-//! JSON lines in, JSON lines out: `scorert MODEL [--threads N] [--precise] [--max-context N]`.
+//! JSON lines in, JSON lines out: `scorert MODEL [--threads N] [--precise] [--max-context N] [--gpu]`.
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> std::process::ExitCode {
     use std::io::{BufRead, Write};
 
-    const USAGE: &str = "usage: scorert MODEL [--threads N] [--precise] [--max-context N]";
+    const USAGE: &str = "usage: scorert MODEL [--threads N] [--precise] [--max-context N] [--gpu]";
     let mut args = std::env::args().skip(1);
     let mut model = None;
     let mut options = scorert::Options::default();
@@ -12,6 +12,7 @@ fn main() -> std::process::ExitCode {
         let mut number = || args.next().and_then(|v| v.parse().ok());
         match arg.as_str() {
             "--precise" => options.precise = true,
+            "--gpu" => options.gpu = true,
             "--threads" | "--max-context" => {
                 let Some(value) = number() else {
                     eprintln!("{USAGE}");

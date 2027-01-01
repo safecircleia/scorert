@@ -14,6 +14,8 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [features]
 default = ["threads"]
 threads = ["dep:rayon"]
+# Runs the transformer layers on the GPU (Vulkan, Metal, DirectX 12) when the engine option `gpu` is set.
+gpu = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -22,6 +24,8 @@ serde_json = "1.0"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 memmap2 = "0.9"
 rayon = { version = "1.12", optional = true }
+wgpu = { version = "31", optional = true, default-features = false, features = ["std", "vulkan", "metal", "wgsl"] }
+pollster = { version = "0.4", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22"

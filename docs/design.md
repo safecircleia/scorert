@@ -6,7 +6,8 @@ ScoreRT is SafeCircle's on-device inference runtime. It runs two model families:
   of answers is picked.
 - **Vigil**: a ModernBERT (mmBERT) encoder with a small decision head that scores seven risk categories.
 
-Priorities, in order: low RAM, precision, speed. CPU only in v0.1. No network, no disk writes, no logging.
+Priorities, in order: low RAM, precision, speed. CPU by default, with an opt-in [GPU backend](#gpu). No
+network, no disk writes of chat data, no logging.
 
 ## Pass bars (written before measuring)
 
@@ -21,6 +22,19 @@ tests in it use tiny random-weight models.
 | Vigil fp16 | same flags as the PyTorch reference, max probability difference below 1e-3 | Met: same flags on 100 inputs, difference at most 1.2e-07 |
 | RAM | peak RSS below LiteRT-LM (Gemma) and TFLite (Vigil) | Met, see the [README](../README.md#performance) |
 | Speed | warm verdict latency below them on the same machine and thread count | Gemma: met. Vigil: met at the median only (slower at the 90th percentile and on a full 512-token window) |
+
+### GPU pass bars (written before measuring)
+
+Measured on the test machine's integrated GPU (AMD Radeon, Vulkan) against the CPU path with `precise`, which
+computes with the same f32 activations.
+
+| Check | Bar | Result |
+|---|---|---|
+| Tiny random models | logits within 1e-4 of transformers / laya, as on the CPU | not yet measured |
+| Gemma, real Q4 weights | decision-token logits within 1e-2 of the CPU; the same verdict on 500 sampled conversations | not yet measured |
+| Vigil fp16 | same flags as the CPU on 100 inputs, max probability difference below 1e-3 | not yet measured |
+| Speed | median warm verdict at least 1.5x faster than the CPU on 4 threads | not yet measured |
+| Memory | peak resident plus GPU memory at most 200 MB above the CPU path | not yet measured |
 
 ## Choice decoding (Gemma)
 
@@ -122,12 +136,42 @@ any slice.
 
 ## Precision rules
 
-- Weights are read straight from the mapped file in one layout for all CPUs; nothing is repacked into RAM.
+- Weights are read straight from the mapped file in one layout for all CPUs; nothing is repacked into RAM. The GPU
+  backend keeps one copy of the layer weights in GPU memory, in the same layout.
 - f32 accumulation in the kernels and f32 softmax for the choice; the Vigil decision softmax is f64, as in the
   reference. Results do not depend on the thread count: each output value is computed by one thread.
 - Activations: dynamic int8 per 32-value block for the integer kernels, or `precise` mode (f32 activations,
   dequantized weights).
 - Vigil stays fp16, as published (lossless).
+
+## GPU
+
+Built with the `gpu` cargo feature and turned on per engine with the option `gpu`. Compute shaders run through
+[wgpu](https://github.com/gfx-rs/wgpu): Vulkan on Android and Linux, Metal on iOS and macOS. Not in the browser yet.
+
+- **What runs there.** The transformer layers of both models, for every forward of two tokens or more. Single-token
+  steps of text generation, the embedding lookup, the final norm, the output rows and Vigil's decision head stay on
+  the CPU.
+- **Numbers.** Activations are f32, as in `precise` mode. Q4 (Gemma) and fp16 (Vigil) weights are read by the
+  shaders as stored in the file. The shaders carry the CPU's approximations of exp, tanh and erf, and the RoPE sines
+  and cosines are computed on the CPU and uploaded, because shading languages bound their precision loosely.
+- **Matrix products** are where the time goes. Each invocation takes 8, 16 or 32 inputs of a row, more for larger
+  matrices with more inputs. A matrix with few rows also splits each row's columns across workgroups and adds the
+  partial sums in a second pass: without that, the test GPU ran short, wide matrices at about a seventh of the speed
+  of tall ones.
+- **Self-check.** When the model is opened, fixed inputs run on the CPU and then on the GPU; if the results differ,
+  the GPU is not used. Between them the inputs reach every matrix product kernel a request can.
+- **Memory.** The weights are copied to GPU memory once, layer by layer, and each layer's mapped pages are released
+  as it goes, so that the two copies are not both in memory. Work is submitted a layer at a time, with at most one
+  more waiting. The CPU's key/value cache stays the only lasting one: the GPU holds a copy for one request.
+- **Falling back.** A model or machine the backend cannot run (no adapter, a software adapter, other weight types),
+  a driver error, a lost device, 30 seconds without an answer or an output that is not a number or all zeros turns
+  the GPU off for that engine. The request is finished on the CPU, the GPU's copy of the weights is freed, and
+  `info` says why.
+- **Privacy.** Every GPU buffer that held activations, keys or values is zeroed when its request ends; once a GPU
+  has failed, that cannot be guaranteed. Copies that wgpu and the graphics driver make in flight are out of
+  ScoreRT's reach.
+- **Tuned on one GPU.** The kernel choices were measured on an AMD integrated GPU. Phone GPUs may want others.
 
 ## Platforms
 

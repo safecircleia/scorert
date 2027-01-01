@@ -206,6 +206,21 @@ impl Rope {
         Rope { inv_freq }
     }
 
+    /// For tokens at positions `first..first + n`: each one's cosines and then its sines, as `apply` computes them,
+    /// for the GPU's kernels.
+    #[cfg(feature = "gpu")]
+    pub fn table(&self, first: usize, n: usize) -> Vec<f32> {
+        let half = self.inv_freq.len();
+        let mut table = vec![0.0; n * 2 * half];
+        for (t, row) in table.chunks_exact_mut(2 * half).enumerate() {
+            let (cos, sin) = row.split_at_mut(half);
+            for ((cos, sin), freq) in cos.iter_mut().zip(sin).zip(&self.inv_freq) {
+                (*sin, *cos) = ((first + t) as f32 * freq).sin_cos();
+            }
+        }
+        table
+    }
+
     /// Rotates one head vector in place.
     pub fn apply(&self, x: &mut [f32], position: usize) {
         let (a, b) = x.split_at_mut(self.inv_freq.len());

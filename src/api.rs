@@ -30,6 +30,8 @@ pub struct Options {
     pub precise: bool,
     /// Longest prompt kept, in tokens (Gemma). 0 means 4096.
     pub max_context: usize,
+    /// Run the layers on the GPU if it can (a build with the `gpu` feature); otherwise the CPU is used.
+    pub gpu: bool,
 }
 
 #[derive(Deserialize)]
@@ -75,7 +77,7 @@ enum Request {
 }
 
 impl Options {
-    /// Parses `{"threads": 2, "precise": false, "max_context": 4096}`; every field is optional.
+    /// Parses `{"threads": 2, "precise": false, "max_context": 4096, "gpu": false}`; every field is optional.
     pub fn from_json(text: &str) -> Result<Self> {
         serde_json::from_str(text).map_err(|_| Error::new("invalid options"))
     }
@@ -179,8 +181,58 @@ pub(crate) enum Model {
     Vigil(Box<Vigil>),
 }
 
+/// The GPU, when the options ask for it: in use, or why it is not.
+pub(crate) enum Accelerator {
+    Off,
+    Unavailable(String),
+    #[cfg(feature = "gpu")]
+    Gpu(std::sync::Arc<crate::gpu::Gpu>),
+}
+
+#[cfg(feature = "gpu")]
+fn use_gpu(model: &mut Model, pool: &Pool) -> Accelerator {
+    let opened = catch_unwind(AssertUnwindSafe(|| {
+        let gpu = crate::gpu::Gpu::open()?;
+        match model {
+            Model::Gemma { net, .. } => net.use_gpu(gpu.clone(), pool)?,
+            Model::Vigil(vigil) => vigil.use_gpu(gpu.clone(), pool)?,
+        }
+        Ok(gpu)
+    }));
+    match opened {
+        Ok(Ok(gpu)) => Accelerator::Gpu(gpu),
+        Ok(Err(reason)) => Accelerator::Unavailable(reason),
+        Err(_) => Accelerator::Unavailable("internal error while opening the GPU".to_owned()),
+    }
+}
+
+#[cfg(not(feature = "gpu"))]
+fn use_gpu(_: &mut Model, _: &Pool) -> Accelerator {
+    Accelerator::Unavailable("this build has no GPU support".to_owned())
+}
+
+impl Accelerator {
+    /// For `info`: the backend in use, and the device or why the GPU is not used.
+    fn describe(&self, info: &mut Value) {
+        info["backend"] = json!("cpu");
+        match self {
+            Accelerator::Off => {}
+            Accelerator::Unavailable(reason) => info["gpu_error"] = json!(reason),
+            #[cfg(feature = "gpu")]
+            Accelerator::Gpu(gpu) => match gpu.failure() {
+                Some(reason) => info["gpu_error"] = json!(reason),
+                None => {
+                    info["backend"] = json!("gpu");
+                    info["gpu"] = json!(gpu.adapter);
+                }
+            },
+        }
+    }
+}
+
 pub struct Engine {
     pub(crate) pool: Pool,
+    pub(crate) accelerator: Accelerator,
     /// Streams started so far.
     streams: u64,
     int8: bool,
@@ -388,7 +440,7 @@ impl Engine {
             n => n.min(MAX_CONTEXT),
         };
         let too_large = || Error::new("the tokenizer is larger than the model vocabulary");
-        let model = match c.meta["arch"].as_str() {
+        let mut model = match c.meta["arch"].as_str() {
             Some("gemma3") => {
                 let net = Box::new(Gemma::load(&c)?);
                 check_control_tokens(&tokenizer, &["<bos>", "<eos>", "<start_of_turn>", "<end_of_turn>"])?;
@@ -414,8 +466,11 @@ impl Engine {
             }
             _ => return Err(Error::new("unknown model architecture")),
         };
+        let pool = Pool::new(options.threads)?;
+        let accelerator = if options.gpu { use_gpu(&mut model, &pool) } else { Accelerator::Off };
         Ok(Engine {
-            pool: Pool::new(options.threads)?,
+            pool,
+            accelerator,
             streams: 0,
             int8: !options.precise,
             max_context,
@@ -445,10 +500,34 @@ impl Engine {
                 json!({"ok": false, "error": "internal error"})
             }
         };
+        #[cfg(feature = "gpu")]
+        self.release_gpu();
         response.to_string()
     }
 
+    /// What the GPU does not keep past a request: its copy of the keys and values (the rest of a stream is single
+    /// tokens, on the CPU) and, once it has failed, its copy of the weights (the CPU is paging its own in again).
+    #[cfg(feature = "gpu")]
+    fn release_gpu(&mut self) {
+        let failed = matches!(&self.accelerator, Accelerator::Gpu(gpu) if gpu.failure().is_some());
+        match &mut self.model {
+            Model::Gemma { net, cache, .. } => {
+                cache.drop_gpu();
+                if failed {
+                    net.drop_gpu();
+                }
+            }
+            Model::Vigil(vigil) if failed => vigil.drop_gpu(),
+            Model::Vigil(_) => {}
+        }
+    }
+
     fn reset(&mut self) {
+        // The panic may have come from the GPU's side: leave it alone from now on.
+        #[cfg(feature = "gpu")]
+        if let Accelerator::Gpu(gpu) = &self.accelerator {
+            gpu.fail("internal error");
+        }
         if let Model::Gemma { net, cache, generation, .. } = &mut self.model {
             *cache = net.new_cache();
             *generation = None;
@@ -459,7 +538,7 @@ impl Engine {
         // serde's messages can quote the input, so report only where parsing failed.
         let request: Request = serde_json::from_str(request)
             .map_err(|e| Error::new(format!("invalid request (line {}, column {})", e.line(), e.column())))?;
-        let Engine { pool, streams, int8, max_context, name, tokenizer, model } = self;
+        let Engine { pool, accelerator, streams, int8, max_context, name, tokenizer, model } = self;
         let (int8, max_context) = (*int8, *max_context);
         match request {
             Request::Info {} => {
@@ -467,11 +546,13 @@ impl Engine {
                     Model::Gemma { net, .. } => ("gemma3", net.cfg.vocab),
                     Model::Vigil(_) => ("vigil", tokenizer.vocab_size()),
                 };
-                Ok(json!({
+                let mut info = json!({
                     "arch": arch, "name": name, "vocab": vocab, "threads": pool.threads(),
                     "precise": !int8, "max_context": max_context, "version": env!("CARGO_PKG_VERSION"),
                     "kernels": format!("{:?}", crate::kernels::detect()),
-                }))
+                });
+                accelerator.describe(&mut info);
+                Ok(info)
             }
             Request::Tokenize { text, special } => Ok(json!({ "ids": tokenizer.encode(&text, special) })),
             Request::Classify { messages, text } => {

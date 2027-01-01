@@ -161,6 +161,35 @@ impl Matrix {
         out
     }
 
+    /// The stored weights and scales as bytes, for the GPU, which reads the same layouts. None for other weight types.
+    #[cfg(feature = "gpu")]
+    #[allow(clippy::type_complexity)]
+    pub fn raw(&self) -> Option<(crate::gpu::Format, &[u8], Option<&[u8]>)> {
+        use crate::gpu::Format;
+        match &self.weights {
+            Weights::Q4 { data, scales } => Some((Format::Q4, data, Some(le_bytes(scales)))),
+            Weights::F16(w) => Some((Format::F16, le_bytes(w), None)),
+            Weights::F32(_) | Weights::Q8 { .. } => None,
+        }
+    }
+
+    /// Drops the weights' pages from this process once the GPU has its own copy.
+    #[cfg(feature = "gpu")]
+    pub fn release(&self) {
+        match &self.weights {
+            Weights::F32(w) => w.release(),
+            Weights::F16(w) => w.release(),
+            Weights::Q8 { data, scales } => {
+                data.release();
+                scales.release();
+            }
+            Weights::Q4 { data, scales } => {
+                data.release();
+                scales.release();
+            }
+        }
+    }
+
     /// Row `row` as f32 (used for embedding lookups).
     pub fn read_row(&self, row: usize, out: &mut [f32]) {
         let c = self.cols;
@@ -189,6 +218,13 @@ impl Matrix {
             }
         }
     }
+}
+
+/// The model file is little-endian, as every target ScoreRT builds for is.
+#[cfg(feature = "gpu")]
+fn le_bytes(values: &[u16]) -> &[u8] {
+    // SAFETY: every byte of a u16 is initialised, and u8 has no alignment.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) }
 }
 
 pub struct Heads {
