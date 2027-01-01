@@ -14,7 +14,9 @@ use crate::ffi;
 use crate::{Backing, Engine, Options};
 
 fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+    // Set where the tests run away from the source tree they were built from, such as on a phone.
+    let dir = std::env::var_os("SCORERT_FIXTURES").map(PathBuf::from);
+    dir.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")).join(name)
 }
 
 fn golden() -> Value {
