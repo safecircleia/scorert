@@ -177,9 +177,9 @@ impl Matrix {
                 }
             }
             Weights::Q4 { data, scales } => {
-                let blocks = data[row * c / 2..][..c / 2].chunks_exact(16);
+                let blocks = data[row * c / 2..][..c / 2].as_chunks::<16>().0;
                 let scales = &scales[row * (c / BLOCK)..][..c / BLOCK];
-                for ((out, w), &scale) in out.chunks_exact_mut(BLOCK).zip(blocks).zip(scales) {
+                for ((out, w), &scale) in out.as_chunks_mut::<BLOCK>().0.iter_mut().zip(blocks).zip(scales) {
                     let scale = f16_to_f32(scale);
                     for j in 0..16 {
                         out[j] = f32::from((w[j] & 15) as i8 - 8) * scale;

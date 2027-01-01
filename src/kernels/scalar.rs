@@ -52,7 +52,7 @@ fn int_dot(w: &[i8], x: &[i8]) -> f32 {
 
 pub fn dot_i8_i8<const N: usize>(w: &[i8], xs: [Int8; N]) -> [f32; N] {
     let mut out = [0.0; N];
-    for (b, w) in w.chunks_exact(BLOCK).enumerate() {
+    for (b, w) in w.as_chunks::<BLOCK>().0.iter().enumerate() {
         for (out, (x, x_scales)) in out.iter_mut().zip(xs) {
             *out += int_dot(w, &x[b * BLOCK..][..BLOCK]) * x_scales[b];
         }

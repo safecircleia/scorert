@@ -13,7 +13,11 @@ __pycache__/
 !tests/fixtures/*.safetensors
 !tests/fixtures/*.scorert
 /bindings/android/src/main/jniLibs/
+/bindings/ios/ScoreRT.xcframework/
 /bindings/web/pkg/
+# Release archives and what goes into them.
+/dist/
+/THIRD-PARTY-LICENSES.txt
 # Your own decision specs can hold private prompts.
 /python/specs/*
 !/python/specs/example.json

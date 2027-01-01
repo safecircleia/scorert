@@ -17,7 +17,8 @@ Runs Gemma 3 chat classifiers and the Vigil risk classifier on the CPU, for Andr
 
 > [!WARNING]
 > **ScoreRT is alpha software.** The API and the model file format can change without notice. No app uses it
-> yet, it has never run on a physical phone or on iOS, and it should not be used to make safety decisions.
+> yet, it has never run on a physical phone, on iOS it has run only in a simulator, and it should not be used to
+> make safety decisions.
 
 ## Why
 
@@ -107,9 +108,14 @@ reports `truncated` the same way.
 | Platform | How |
 |---|---|
 | Android 7+ (arm64-v8a, x86_64) | `rustup target add aarch64-linux-android x86_64-linux-android`, then `ANDROID_NDK_HOME=… bindings/android/build.sh`, then `ScoreRT.open(path).use { it.run(request) }` from Kotlin. `bindings/android/smoke.sh MODEL` runs it on a device or emulator and also needs `ANDROID_HOME`, `adb` and `kotlinc`. |
-| iOS 15+ | On a Mac with Xcode: `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`, then `bindings/ios/build-xcframework.sh`, then add the Swift package. |
+| iOS 15+ | On a Mac with Xcode: `rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios`, then `bindings/ios/build-xcframework.sh`, then add the Swift package. |
 | Web | `bindings/web/build.sh` (needs wasm-pack), then `load(await fetch(url))` inside a Web Worker. Serve the model uncompressed, with `Content-Length`. Single thread; the whole model sits in wasm memory, which a phone browser may refuse. |
 | C | [include/scorert.h](include/scorert.h) |
+
+**Releases.** A tag `vX.Y.Z` publishes a pre-release with an archive for each platform above, and the command line
+and C library for Linux (x86_64 and arm64, glibc 2.39 or newer) and macOS (Apple silicon). Each comes with a
+SHA-256 sum and signed build provenance: `gh attestation verify FILE --repo safecircleia/scorert`. No release has
+been published yet.
 
 ## Performance
 
@@ -156,13 +162,12 @@ release build; ScoreRT's library is 1.0 and 1.2 MiB.
 - CPU only; no GPU, NPU or TPU.
 - Two model families: Gemma 3 text, and ModernBERT with Vigil's head. It is not a general runtime.
 - No 32-bit Arm.
-- Run so far on an x86_64 Linux desktop, headless Chrome on it, and an x86_64 Android emulator. The Arm kernels
-  have only run under QEMU, so there are no phone figures.
+- Run so far on an x86_64 Linux desktop, headless Chrome on it, an x86_64 Android emulator and, in CI, Arm Linux,
+  Apple silicon Macs and the iOS simulator. Never on a phone, so there are no phone figures.
 - x86 without AVX2, such as that emulator, falls back to scalar code and is several times slower than
   LiteRT-LM (a first verdict took 33 s against 9 s; thread counts were not matched).
 - No i8mm kernels yet.
-- iOS has never run. The Rust library builds, but the framework needs a Mac and the Swift wrapper has never
-  been compiled.
+- On iOS it has run only in the simulator, in CI: the Swift package loads the test model and classifies.
 
 ## Development
 

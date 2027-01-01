@@ -1,0 +1,157 @@
+# Builds the release archives. CI runs this on every change and tests what it made; a release publishes the same files.
+name: Build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # The toolchain of the published files. Fixed, as the other build tools are, so that a tag builds what CI tested.
+  RUST: '1.101'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  licences:
+    name: third-party licences
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
+        with:
+          tool: cargo-about@0.9.3
+      - run: cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: licences
+          path: THIRD-PARTY-LICENSES.txt
+
+  cli:
+    name: command line and C library (${{ matrix.name }})
+    needs: licences
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The Linux binaries need the glibc of the image that built them, or a newer one: 2.39 here.
+          - { os: ubuntu-24.04, name: linux-x86_64, library: libscorert.so }
+          - { os: ubuntu-24.04-arm, name: linux-aarch64, library: libscorert.so }
+          - { os: macos-26, name: macos-aarch64, library: libscorert.dylib }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licences
+      - run: rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
+      - run: cargo build --release --locked
+      - name: Smoke test
+        run: |
+          echo '{"op":"classify","messages":["a: hello","b: the cat on the mat"]}' \
+            | target/release/scorert tests/fixtures/tiny-gemma-q4.scorert | tee answer.json
+          grep -qF '"answer":"{\"level\": \"top\", \"kind\": \"a\"}"' answer.json
+      - name: Package
+        run: |
+          mkdir -p out/include
+          cp target/release/scorert "target/release/${{ matrix.library }}" target/release/libscorert.a out/
+          cp include/scorert.h out/include/
+          scripts/package.sh "${{ matrix.name }}" out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scorert-${{ matrix.name }}
+          path: dist/*.tar.gz
+
+  android:
+    name: Android libraries
+    needs: licences
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licences
+      - run: |
+          rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
+          rustup target add aarch64-linux-android x86_64-linux-android
+      - run: bindings/android/build.sh
+      - name: Package
+        run: |
+          mkdir -p out/include
+          cp -R bindings/android/src out/
+          cp include/scorert.h out/include/
+          scripts/package.sh android out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scorert-android
+          path: dist/*.tar.gz
+
+  ios:
+    name: XCFramework and Swift package
+    needs: licences
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licences
+      - run: |
+          rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+      - run: bindings/ios/build-xcframework.sh
+      - name: Package
+        run: |
+          mkdir -p out
+          cp -R bindings/ios/ScoreRT.xcframework bindings/ios/Sources out/
+          # The tests read the repository's test model, so the archive has neither them nor their target.
+          sed '/\.testTarget(/d' bindings/ios/Package.swift > out/Package.swift
+          scripts/package.sh ios out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scorert-ios
+          path: dist/*.tar.gz
+
+  web:
+    name: wasm package
+    needs: licences
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licences
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
+        with:
+          tool: wasm-pack@0.15.2
+      - run: |
+          rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
+          rustup target add wasm32-unknown-unknown
+      - run: bindings/web/build.sh
+      - name: Package
+        run: |
+          mkdir -p out
+          cp -R bindings/web/pkg bindings/web/scorert.js bindings/web/scorert.d.ts out/
+          rm -f out/pkg/.gitignore
+          scripts/package.sh web out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scorert-web
+          path: dist/*.tar.gz

@@ -5,7 +5,8 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 model=$1
 kotlinc=${KOTLINC:-kotlinc}
-stdlib=${KOTLIN_STDLIB:-$(dirname "$(command -v "$kotlinc")")/../lib/kotlin-stdlib.jar}
+# kotlinc is often a symlink into its install, so follow it to find the library next to it.
+stdlib=${KOTLIN_STDLIB:-$(dirname "$(readlink -f "$(command -v "$kotlinc")")")/../lib/kotlin-stdlib.jar}
 d8=$(ls "${ANDROID_HOME:?set ANDROID_HOME}"/build-tools/*/d8 | sort -V | tail -1)
 out=$(mktemp -d)
 dir=/data/local/tmp/scorert-smoke
