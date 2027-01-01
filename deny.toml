@@ -13,8 +13,9 @@ targets = [
 ]
 
 [licenses]
-# Unicode-3.0 is for unicode-ident, which only runs at build time.
-allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
+# Unicode-3.0 is for unicode-ident, which only runs at build time. ISC (libloading) and Zlib (foldhash) come in with
+# the `gpu` feature, which release builds leave out.
+allow = ["Apache-2.0", "MIT", "Unicode-3.0", "ISC", "Zlib"]
 
 [bans]
 multiple-versions = "allow"
