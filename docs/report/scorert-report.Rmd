@@ -1,7 +1,7 @@
 ---
 title: "Low-memory on-device inference by scoring fixed answers"
 author: "Tomás Palma Sánchez"
-date: "2027-01-01"
+date: "2027-01-01, revised 2027-01-02"
 output:
   pdf_document:
     number_sections: true
@@ -31,10 +31,10 @@ library(ggplot2)
 
 # Abstract {-}
 
-ScoreRT is an alpha inference runtime, written in Rust, for two safety classifiers that run on the CPU: Gemma 3 1B
-chat classifiers and the Vigil risk classifier, a ModernBERT encoder. Weights are read straight from the mapped model
-file. For Gemma, the system prompt is computed once and reused, and the answer is picked from a closed set by running
-the output layer only where the allowed answers differ, instead of generating text.
+ScoreRT is an alpha inference runtime, written in Rust, for two safety classifiers: Gemma 3 1B chat classifiers and
+the Vigil risk classifier, a ModernBERT encoder. It runs them on the CPU, with an optional GPU backend. Weights are read
+straight from the mapped model file. For Gemma, the system prompt is computed once and reused, and the answer is picked
+from a closed set by running the output layer only where the allowed answers differ, instead of generating text.
 
 On a laptop CPU with four threads, a Gemma 3 1B verdict with 4-bit weights took a median of 1.5 s after the first one,
 with 470 MiB of peak resident memory, against 4.2 s and 1,305 MiB for LiteRT-LM with 4-bit weights. For each token it
@@ -42,8 +42,14 @@ actually processed, ScoreRT was not faster. Its verdicts are quicker because it 
 it was compared with opened a new conversation for every check. Vigil in fp16 took a median of 1.2 s and 326 MiB,
 against 1.5 s and 1,143 MiB for its fp32 TensorFlow Lite file, and was slower at the 90th percentile and on the longest
 conversations. Agreement with the reference implementation at the level of logits was checked for Gemma with
-unquantised weights. Whether 4-bit weights with 8-bit activations reach the same decisions is not established here. No
-figure comes from a phone.
+unquantised weights. Whether 4-bit weights with 8-bit activations reach the same decisions is not established here.
+
+Seven Android phones ran ScoreRT alone. On six of them the median verdict took 1.5 to 8.9 s with Gemma and 1.8 to 10 s
+with Vigil. The seventh, an older phone without Arm's dot-product instructions, ran ten of the chats and took 14 and
+17 s. Every phone made the same decisions as the laptop on every chat it ran.
+
+*Revised on 2027-01-02 to add the phone runs, the GPU backend and the licence. The laptop measurements on the CPU are
+those of the first version.*
 
 # Introduction
 
@@ -101,8 +107,11 @@ In Gemma's linear layers, including the projections inside attention, the inputs
 blocks of 32 as they arrive; a `precise` option keeps them in fp32. Attention scores and weighted sums are computed in
 fp32, and Gemma's output layer and all of Vigil take fp32 inputs. Dot products have x86-64 (AVX2
 with FMA and F16C), Arm NEON (using the dot-product extension where present) and WebAssembly SIMD versions, each
-tested against a scalar version that is also the fallback. The instruction set is chosen when the program runs. Work
-is split over output rows and query tokens on up to four threads by default; the web build uses one.
+tested against a scalar version that is also the fallback. The instruction set is chosen when the program runs.
+
+A request runs inside the thread pool, and work over output rows and query tokens is split into many small chunks, so
+that a slow core holds the others up by one small chunk at most. The default is up to four threads; the web build uses
+one.
 
 ## The Gemma path
 
@@ -169,12 +178,24 @@ decision head run once per row, at the true length instead of padded to 512. Eac
 temperature, and a category is flagged when it passes the threshold in the checkpoint's spec, which can also require it to be
 the top category. The weights stay in fp16.
 
+## The GPU backend
+
+A build with the `gpu` cargo feature, opened with the option `gpu`, runs the transformer layers of both models through
+wgpu [@wgpu]: Vulkan on Android and Linux, Metal on iOS and macOS. It is off by default. Single-token steps of text
+generation, the embedding lookup, Gemma's final norm, the output rows and Vigil's decision head stay on the CPU. Activations
+are fp32, as with `precise`, and the Q4 and fp16 weights are read as stored, from one copy in GPU memory. When a model is
+opened, fixed inputs run on the CPU and then on the GPU, and if the results differ the GPU is not used. A driver error, a
+lost device, 30 seconds without an answer or an output that is not a number or all zeros turns the GPU off, and the
+request is finished on the CPU.
+
 ## What happens to chat text
 
 The library makes no network calls, writes no files and logs nothing. Chat text is encoded with control tokens disabled, so
 typed text cannot fake the end of a turn. After a verdict, the cache is cut back to the fixed prefix and the dropped
-keys and values are overwritten with zeros. That covers the cache only: activations, other working buffers and the
-request text are freed without being wiped.
+keys and values are overwritten with zeros. On the CPU that covers the cache only: activations, other working buffers
+and the request text are freed without being wiped. With the GPU backend, every GPU buffer that held activations, keys or
+values is also zeroed when its request ends. Once a GPU has failed that cannot be guaranteed, and copies that wgpu and the
+graphics driver make in flight are out of ScoreRT's reach.
 
 ## Interfaces and platforms
 
@@ -185,10 +206,11 @@ Table: Platform status in version 0.1.0.
 
 | Platform | What has run |
 |:----|:--------|
-| x86-64 Linux | Run on a laptop |
-| Web (WebAssembly SIMD) | Run in headless Chrome on that laptop, one thread |
-| Android 7 and later (arm64-v8a, x86_64) | Run on an x86_64 emulator; the Arm kernels have only run under QEMU |
-| iOS 15 and later | The Rust library builds; it has never run and the Swift wrapper has never been compiled |
+| x86-64 Linux | Run on a laptop; tests in CI |
+| Arm Linux and Apple silicon Macs | Tests in CI |
+| Web (WebAssembly SIMD) | Run in headless Chrome on that laptop, one thread, and in CI |
+| Android 7 and later (arm64-v8a, x86_64) | Run on seven arm64 phones with Android 8.1 to 16 and on an x86_64 emulator; the Kotlin binding on x86_64 emulators with Android 7 and 15 in CI |
+| iOS 15 and later | Run in the simulator only, in CI, where the Swift package loads a test model and classifies; never on an iPhone |
 
 # Correctness
 
@@ -196,7 +218,8 @@ The tests in the repository use tiny random-weight models with expected outputs 
 the transformers library for Gemma and the Laya package [@laya] for ModernBERT. With fp32 inputs, logits must be within $10^{-4}$ for fp32, Q8 and Q4
 weights; greedy decoding must produce the same tokens. With 8-bit inputs, logits must be within 5% of the largest
 reference logit. Every SIMD kernel is compared with the scalar one on random inputs, and the NEON and WebAssembly
-kernels also run under QEMU and Node.
+kernels also run under QEMU and Node. In CI the tests also run on real Arm cores, and they passed on each of the seven
+phones.
 
 The following checks used the real checkpoints, which are not in the repository.
 
@@ -214,16 +237,21 @@ notes.
 These checks show that the architecture and the tokenizers are reproduced. They do not show that the Gemma configuration
 measured below, 4-bit weights with 8-bit inputs, reaches the same decisions as the unquantised model.
 
+Two further checks compare ScoreRT with itself. On the laptop's GPU, with the real checkpoints, Gemma gave the same
+answer as the CPU with `precise` on all 500 sampled conversations, with decision-token logits within $2.7 \times 10^{-5}$,
+and Vigil the same flags on all 100 inputs, with probabilities within $8.1 \times 10^{-7}$. On the seven phones, every chat
+that ran got the same decision as on the laptop.
+
 # Performance
 
-**Nothing here was measured on a phone.** The timings and memory figures for Gemma and Vigil below were measured on
-2027-01-01 on a laptop with an AMD Ryzen 7 7730U, with four threads, on the CPU for every runtime. Their input was 30
-synthetic conversations from test sets never used in training. The ScoreRT figures among them come from the last build
-measured, after the final speed change. It predates the published commit, and its compute kernels have not changed since.
-Each runtime ran in its own process, and memory is the peak resident set of that process. The references were driven
-from Python, so their figures include the Python host (47 MiB for LiteRT-LM and 37 MiB for TensorFlow Lite before a
-model was loaded). The web, library-size and emulator figures at the end of this section have their own conditions. The
-benchmark scripts and raw outputs are not published.
+The Gemma and Vigil tables that compare runtimes were measured on 2027-01-01 on a laptop with an AMD Ryzen 7 7730U,
+with four threads, on the CPU for every runtime. Their input was 30 synthetic conversations from test sets never used in
+training. The ScoreRT figures among them come from a build older than the commit described here: its compute kernels do
+the same arithmetic, but the way work is split across threads has changed since, and these figures were not measured
+again. Each runtime ran in its own process, and memory is the peak resident set of that process. The references were
+driven from Python, so their figures include the Python host (47 MiB for LiteRT-LM and 37 MiB for TensorFlow Lite before
+a model was loaded). The phone, GPU, web, library-size and emulator figures have their own conditions, and on phones and
+on the GPU only ScoreRT was measured. The laptop benchmark scripts and the raw outputs are not published.
 
 ## Gemma 3 1B
 
@@ -302,6 +330,62 @@ fp32, which accounts for much of the difference in file size. In memory, TensorF
 memory at the end of a run, against 12 MiB for ScoreRT, which reads its weights from the mapped file without copying
 them.
 
+## Android phones
+
+ScoreRT ran on physical phones rented from Google's Developer Device Platform, once per phone on 2027-01-01, with the
+default threads, the same 30 chats and the model file already in the file cache. Times are per verdict. The medians and
+90th percentiles of both models leave out the first check; Gemma's is given separately, because it also computes the
+system prompt. These runs used a newer build than the laptop tables, so the two are not directly comparable.
+
+Table: ScoreRT on six Android phones. Verdict times are the median and the 90th percentile.
+
+| Phone | Chip | Gemma Q4 | Gemma, first | Vigil fp16 |
+|:------|:-----|-----:|----:|-----:|
+| Galaxy S25, Android 16 | Snapdragon 8 Elite | 1.5 / 2.1 s | 3.8 s | 1.8 / 2.1 s |
+| Pixel 10, Android 16 | Tensor G5 | 2.0 / 3.1 s | 8.0 s | 1.9 / 2.6 s |
+| Pixel 6, Android 13 | Tensor | 2.7 / 4.2 s | 9.0 s | 2.9 / 3.9 s |
+| Pixel 5, Android 11 | Snapdragon 765G | 4.9 / 7.6 s | 17 s | 5.4 / 7.8 s |
+| Galaxy A15 5G, Android 16 | Dimensity 6100+ | 5.1 / 7.8 s | 18 s | 5.5 / 8.1 s |
+| Moto G05, Android 15 | Helio G81 | 8.9 / 14 s | 30 s | 10 / 15 s |
+
+An older Fujitsu F-01L (Android 8.1, no dot-product instructions), on the first ten of those chats, took 14 s per Gemma
+verdict at the median (57 s for the first) and 17 s per Vigil verdict. Across the seven phones, peak resident memory was
+at most 480 MiB for Gemma and 330 MiB for Vigil.
+
+Eight threads, compared with the default on five of the chats, took 0.6 to 0.9 times as long per Gemma verdict on six of
+the seven phones and 1.45 times as long on the Pixel 10; for Vigil the range was 0.6 to 1.1. In separate runs of the
+same code with Gemma on three of the phones, eight threads used up to 1.4 times the CPU time of four. The script that runs
+the phones, `scripts/devices.sh`, is in the repository.
+
+\Needspace{22\baselineskip}
+
+## GPU
+
+The GPU backend was measured on 2027-01-01 on the laptop's integrated graphics (AMD Radeon, Vulkan), over the same 30
+chats, three rounds of each configuration in turn; the CPU columns use four threads. Other programs were running, so the
+CPU figures are a little slower than in the tables above and all of them are rough: in the busiest round Vigil ran about
+as fast on the CPU as on the GPU.
+
+Table: Gemma 3 1B Q4 on the laptop's GPU and CPU.
+
+| | GPU | CPU | CPU, `precise` |
+|:------------|------:|------:|------:|
+| Verdict, median / 90th percentile | 0.9 / 1.5 s | 1.7 / 2.6 s | 2.2 / 3.4 s |
+| First verdict after loading | 3.0 s | 5.5 s | 7.5 s |
+| Load | 2.1 s | under 0.1 s | under 0.1 s |
+| Peak memory, resident plus GPU | 596 MiB | 474 MiB | 473 MiB |
+
+Table: Vigil fp16 on the laptop's GPU and CPU.
+
+| | GPU | CPU | CPU, `precise` |
+|:------------|------:|------:|------:|
+| Verdict, median / 90th percentile | 0.7 / 1.4 s | 1.3 / 1.8 s | 1.4 / 2.1 s |
+| Load | 0.7 s | under 0.1 s | under 0.1 s |
+| Peak memory, resident plus GPU | 410 MiB | 328 MiB | 328 MiB |
+
+The GPU backend has never run on a phone's GPU, Metal has run only on a Mac in CI, and the kernels are tuned on this one
+chip. It does not run in the browser.
+
 ## Web and library size
 
 In headless Chrome on the same laptop, with one thread, Gemma Q4 and a two-line chat, loading took 1.6 s from
@@ -309,8 +393,8 @@ localhost (0.65 s from a copy in the browser's private file system), the first v
 with 698 MiB of WebAssembly memory. No raw output was kept of these web timings, of the emulator comparison below or of
 the cache sizes in the Gemma table; they are the figures recorded in the repository's README.
 
-In an Android release build, ScoreRT's native library is 1.0 MiB for arm64 and 1.2 MiB for x86_64. The LiteRT-LM
-0.21.0 libraries add 21.8 and 27.9 MiB.
+In an Android release build, ScoreRT's native library is 1.0 MiB for arm64 and 1.2 MiB for x86_64, and 4.5 and 5.1 MiB
+with the GPU backend. The LiteRT-LM 0.21.0 libraries add 21.8 and 27.9 MiB.
 
 On x86 without AVX2, such as the Android emulator used here, ScoreRT falls back to scalar code and was several times
 slower than LiteRT-LM (a first verdict took 33 s against 9 s; thread counts were not matched).
@@ -318,17 +402,20 @@ slower than LiteRT-LM (a first verdict took 33 s against 9 s; thread counts were
 # Limitations
 
 - Alpha software. The interface and the model format can change, and it should not be used to make safety decisions.
-- CPU only: no GPU, NPU or TPU.
+- CPU by default. The GPU backend is new and has not run on a phone. No NPU or TPU.
 - Two model families. No 32-bit Arm, and no kernels for Arm's `i8mm` extension.
-- Never run on a physical phone or on iOS, so there are no phone timings, memory figures or energy figures.
+- The phone figures are one run on each of seven phones, of ScoreRT alone. There are no energy figures.
+- On iOS it has run only in the simulator, never on an iPhone.
 - Agreement of decisions between the quantised and unquantised model is not established here.
 - Answer probabilities are not calibrated.
-- The real checkpoints are not part of the repository, and the benchmark scripts and raw outputs are not published.
+- The real checkpoints are not part of the repository, and the laptop benchmark scripts and the raw outputs are not
+  published.
 
 # Availability
 
-The source, its tests and the design notes are public on GitHub [@scorert]. The commit described here (ed3b23b) carries
-no licence. Model weights are not part of the repository and have their own terms: converted Gemma weights stay under the
+The source, its tests and the design notes are public on GitHub [@scorert] under the Apache License 2.0, which does not
+cover the ScoreRT and SafeCircle names and logos. This report describes commit 5dd7d6f. Model weights are not part of the
+repository and have their own terms: converted Gemma weights stay under the
 [Gemma Terms of Use](https://ai.google.dev/gemma/terms), and Vigil's are under the SafeCircle Research License.
 
 # References {-}
